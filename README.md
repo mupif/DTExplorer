@@ -1,4 +1,4 @@
-# DT Explorer
+# DT Explorer — Digital Twin Explorer
 
 Browser-based tools for exploring the **Digital Twins** stored in MuPIF DB: the entities of its **Entity Data Model (EDM)**. They show how entities are composed, which entities they were derived from, which workflow executions produced them, and which executions used them as input.
 
