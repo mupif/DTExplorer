@@ -20,7 +20,7 @@
  * - dropping a dragged node keeps it where it was put: later layouts do not move it (until *Arrange*).
  */
 import {describeNode, measureNode, AUTO_FOLD_VALUES} from './describe.js';
-import {defineShapes, createEntityCell, createExecutionCell, createEdgeCell, measureText, COLORS, setCanvasTheme, markSelected} from './Shapes.js';
+import {defineShapes, createEntityCell, createExecutionCell, createGroupCell, createEdgeCell, measureText, COLORS, setCanvasTheme, markSelected} from './Shapes.js';
 import {layoutGraph} from '../graph/Layout.js';
 import {CanvasZoomPan, ZOOM_MIN} from './ZoomPan.js';
 import {CanvasMinimap} from './Minimap.js';
@@ -119,7 +119,8 @@ export class GraphView{
         const descs = new Map(), sizes = new Map();
         for(const [key, node] of this.model.nodes){
             const schema = node.kind === 'entity' ? this.schemaOf(node.db) : null;
-            let desc = describeNode(node, schema);
+            const shown = node.kind === 'group' ? this.model.consumersShown(node.entity).length : 0;
+            let desc = describeNode(node, schema, {shown});
             if(this.isFolded(key, desc.values)) desc = describeNode(node, schema, {folded: true});
             descs.set(key, desc);
             sizes.set(key, measureNode(node, desc, measureText));
@@ -155,6 +156,7 @@ export class GraphView{
             cells.push(node.kind === 'entity'
                 ? createEntityCell(node, desc, pos, size, {selected, selectedAttribute: selected ? sel.attribute ?? null : null,
                     folded: this.isFolded(key, desc.values), root: this.model.roots.has(key)})
+                : node.kind === 'group' ? createGroupCell(node, desc, pos, size, {selected})
                 : createExecutionCell(node, desc, pos, size, {selected}));
         }
         for(const edge of this.model.edges.values()){

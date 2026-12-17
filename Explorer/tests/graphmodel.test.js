@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readJSON} from './helpers.js';
 import {Schema} from '../src/model/Schema.js';
-import {GraphModel, entityKey, executionKey, executionRoots} from '../src/graph/GraphModel.js';
+import {GraphModel, entityKey, executionKey, executionRoots, groupKey} from '../src/graph/GraphModel.js';
 
 const schema = Schema.fromJSON(readJSON('tests/data/dms-schema.json'));
 const DB = 'dms0';
@@ -269,4 +269,53 @@ test('meta.parent gives a "belongs to" edge to a stub, unless the two are linked
     g.mergeEntity(DB, schema, {meta: {id: 'b9', type: 'Beam'}, cs: 'cs9'});
     assert.deepEqual(kinds(g), [`link:${K('b9')}>${K('cs9')}`]);
     assert.equal(g.node(K('b9')).type, 'Beam');
+});
+
+test('executions using an entity: stubs linked from it, with the records read; reading the entity keeps them', () => {
+    const g = new GraphModel();
+    g.mergeEntity(DB, schema, {meta: {id: 'b1', type: 'Beam'}}, {root: true});
+    const records = new Map([['xa', {WorkflowID: 'wf', WorkflowVersion: 2, Status: 'Finished'}]]);
+    g.mergeConsumers(K('b1'), ['xa', 'xb'], 2, {records});
+    assert.deepEqual(g.node(K('b1')).consumers, {total: 2});
+    assert.deepEqual(kinds(g), [`input:${K('b1')}>${executionKey('xa')}`, `input:${K('b1')}>${executionKey('xb')}`]);
+    assert.equal(g.node(executionKey('xa')).state, 'stub');
+    assert.equal(g.node(executionKey('xa')).preview.WorkflowID, 'wf');
+    assert.equal(g.node(executionKey('xb')).preview, null);
+    assert.deepEqual(g.consumersShown(K('b1')).map(n => n.id), ['xa', 'xb']);
+    // expanding the entity again does not drop them
+    g.mergeEntity(DB, schema, {meta: {id: 'b1', type: 'Beam'}, length: {value: 1, unit: 'm'}});
+    assert.equal(g.consumersShown(K('b1')).length, 2);
+    // loading such an execution: its mapping edge is the same edge, labelled with the root
+    g.mergeExecution('xa', {EDMMapping: [{Name: 'beam', EDMEntity: 'Beam', DBName: DB, id: 'b1'}]});
+    assert.equal(g.edge(`i|${K('b1')}|${executionKey('xa')}`).label, 'beam');
+    assert.equal(g.edges.size, 2);
+});
+
+test('an execution which produced the entity is not drawn as using it', () => {
+    const g = new GraphModel();
+    g.mergeEntity(DB, schema, {meta: {id: 'b1', type: 'Beam', execution: 'xp'}}, {root: true});
+    g.mergeConsumers(K('b1'), ['xp'], 1);
+    assert.deepEqual(kinds(g), [`output:${executionKey('xp')}>${K('b1')}`]);
+});
+
+test('many executions: one group node; added ones become nodes; collapsing the entity removes them', () => {
+    const g = new GraphModel();
+    g.mergeEntity(DB, schema, {meta: {id: 'b1', type: 'Beam'}}, {root: true});
+    g.mergeConsumers(K('b1'), [], 25, {grouped: true});
+    const gk = groupKey(DB, 'b1');
+    const group = g.node(gk);
+    assert.deepEqual([group.kind, group.total, group.entity, group.type], ['group', 25, K('b1'), 'Beam']);
+    assert.deepEqual(kinds(g), [`uses:${K('b1')}>${gk}`]);
+    const rev = group.rev;
+    g.addConsumers(K('b1'), ['x1', 'x2']);
+    assert.ok(group.rev > rev);
+    assert.equal(g.consumersShown(K('b1')).length, 2);
+    // looked up again: the same group, its count updated
+    g.mergeConsumers(K('b1'), [], 26, {grouped: true});
+    assert.equal(g.node(gk).total, 26);
+    assert.equal([...g.nodes.values()].filter(n => n.kind === 'group').length, 1);
+    // collapsing the entity: the group and the executions go, the count is forgotten
+    assert.deepEqual(g.collapse(K('b1')).sort(), [gk, executionKey('x1'), executionKey('x2')].sort());
+    assert.equal(g.node(K('b1')).consumers, null);
+    assert.throws(() => g.mergeConsumers('e|x|y', [], 0), /No entity/);
 });

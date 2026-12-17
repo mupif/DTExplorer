@@ -8,7 +8,9 @@
  * A stub is the header alone, dashed. Ports: ``head`` at the left of the header (where edges end), ``tail`` at
  * the right of the header (where edges other than links start) and one ``link:<attribute>`` port per link row.
  *
- * ``dt.Execution`` is an orange hexagon (dashed while not loaded) with a +/− button on its lower edge.
+ * ``dt.Execution`` is an orange hexagon (dashed while not loaded) with a + button on its lower edge (load the details,
+ * show the inputs and outputs). ``dt.Group`` is a double-outlined hexagon standing for many executions using an
+ * entity (the inspector lists them).
  *
  * ``dt.Edge``: a link attribute (gray, from its row, with a diamond at the container), ``belongs to`` (purple, dashed),
  * ``derived from`` (orange, dashed) and the inputs and outputs of executions (orange; labelled with the
@@ -86,6 +88,7 @@ export function defineShapes(){
         },
     });
     joint.dia.Element.define('dt.Execution', {});
+    joint.dia.Element.define('dt.Group', {});
     joint.shapes.standard.Link.define('dt.Edge', {
         attrs: {line: {stroke: COLORS.link, strokeWidth: 1.5, targetMarker: ARROW}},
         connector: {name: 'curve', args: {sourceDirection: 'right', targetDirection: 'left'}},
@@ -252,7 +255,7 @@ export function createExecutionCell(node, desc, position, size, {selected = fals
             ...b.markup,
         ],
         attrs: {
-            body: {points: `0,${h / 2} ${s},0 ${w - s},0 ${w},${h / 2} ${w - s},${h} ${s},${h}`,
+            body: {points: hexagon(w, h),
                 fill: COLORS.execFill, stroke: selected ? COLORS.selected : COLORS.execStroke, strokeWidth: selected ? 2.5 : 1.5,
                 strokeDasharray: stub ? '5 3' : null, cursor: 'move',
                 filter: stub ? null : {name: 'dropShadow', args: {dx: 0, dy: 1, blur: 3, color: '#000000', opacity: COLORS.shadow}}},
@@ -262,6 +265,52 @@ export function createExecutionCell(node, desc, position, size, {selected = fals
             subtitle: {x: w / 2, y: h / 2 + 9, text: desc.subtitle, textAnchor: 'middle', textVerticalAnchor: 'middle',
                 fontSize: HEX.FONT, fontFamily: FONT_FAMILY, fill: COLORS.execText, opacity: 0.85, pointerEvents: 'none'},
             ...b.attrs,
+        },
+    });
+}
+
+/**
+ * @param {number} w
+ * @param {number} h
+ * @param {number} [inset]
+ * @returns {string} the points of a hexagon filling a w × h box (less *inset* on every side)
+ */
+function hexagon(w, h, inset = 0){
+    const s = HEX_SLANT, i = inset;
+    return `${i},${h / 2} ${s + i * 0.5},${i} ${w - s - i * 0.5},${i} ${w - i},${h / 2} ${w - s - i * 0.5},${h - i} ${s + i * 0.5},${h - i}`;
+}
+
+/**
+ * Create the double-outlined hexagon of a group of executions using an entity.
+ *
+ * @param {import('../graph/GraphModel.js').GroupNode} node
+ * @param {import('./describe.js').NodeDescription} desc
+ * @param {{x: number, y: number}} position
+ * @param {{w: number, h: number}} size
+ * @param {{selected?: boolean}} [marks]
+ * @returns {joint.dia.Element}
+ */
+export function createGroupCell(node, desc, position, size, {selected = false} = {}){
+    const {w, h} = size;
+    const stroke = selected ? COLORS.selected : COLORS.execStroke;
+    return new joint.shapes.dt.Group({
+        id: node.key,
+        position: {x: position.x, y: position.y},
+        size: {width: w, height: h},
+        markup: [
+            {tagName: 'polygon', selector: 'body', children: [{tagName: 'title', selector: 'bodyTitle'}]},
+            {tagName: 'polygon', selector: 'inner'},
+            {tagName: 'text', selector: 'title'},
+            {tagName: 'text', selector: 'subtitle'},
+        ],
+        attrs: {
+            body: {points: hexagon(w, h), fill: COLORS.body, stroke, strokeWidth: selected ? 2.5 : 1.5, cursor: 'move'},
+            bodyTitle: {text: `${node.total} executions use ${node.type} ${node.id}: select to list them`},
+            inner: {points: hexagon(w, h, 4), fill: 'none', stroke, strokeWidth: 1.5, pointerEvents: 'none'},
+            title: {x: w / 2, y: h / 2 - 8, text: desc.title, textAnchor: 'middle', textVerticalAnchor: 'middle',
+                fontSize: HEX.TITLE_FONT, fontWeight: 'bold', fontFamily: FONT_FAMILY, fill: COLORS.process, pointerEvents: 'none'},
+            subtitle: {x: w / 2, y: h / 2 + 9, text: desc.subtitle, textAnchor: 'middle', textVerticalAnchor: 'middle',
+                fontSize: HEX.FONT, fontFamily: FONT_FAMILY, fill: COLORS.process, pointerEvents: 'none'},
         },
     });
 }
@@ -295,7 +344,7 @@ export function edgeStyle(kind){
 export function createEdgeCell(edge, model, selected){
     const end = (key, side) => {
         const node = model.node(key);
-        if(node.kind === 'execution') return {id: key, anchor: {name: side === 'source' ? 'right' : 'left'}};
+        if(node.kind !== 'entity') return {id: key, anchor: {name: side === 'source' ? 'right' : 'left'}};
         if(side === 'target') return {id: key, port: 'head'};
         return {id: key, port: edge.kind === 'link' ? linkPortId(edge.attribute) : 'tail'};
     };
@@ -332,6 +381,10 @@ export function markSelected(cell, selected, attribute = null){
         cell.attr('line', {stroke: selected ? COLORS.selected : edgeStyle(cell.get('dtKind')).color, strokeWidth: selected ? 2.5 : 1.5});
     }else if(type === 'dt.Execution'){
         cell.attr('body', {stroke: selected ? COLORS.selected : COLORS.execStroke, strokeWidth: selected ? 2.5 : 1.5});
+    }else if(type === 'dt.Group'){
+        const stroke = selected ? COLORS.selected : COLORS.execStroke;
+        cell.attr('body', {stroke, strokeWidth: selected ? 2.5 : 1.5});
+        cell.attr('inner/stroke', stroke);
     }else if(type === 'dt.Entity'){
         const whole = selected && attribute === null;
         cell.attr('body', {stroke: whole ? COLORS.selected : COLORS.stroke, strokeWidth: whole ? 2.5 : 1});

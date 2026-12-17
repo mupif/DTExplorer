@@ -111,3 +111,16 @@ test('edge styles: links with a diamond at the container, belongs to purple dash
     assert.equal(edgeStyle('input').dash, null);
     assert.equal(edgeStyle('output').color, COLORS.process);
 });
+
+test('groups of executions and execution stubs with a preview', () => {
+    const g = new GraphModel();
+    g.mergeEntity(DB, schema, {meta: {id: 'b1', type: 'Beam'}}, {root: true});
+    g.mergeConsumers(K('b1'), [], 25, {grouped: true});
+    const group = [...g.nodes.values()].find(n => n.kind === 'group');
+    assert.deepEqual([describeNode(group, schema).title, describeNode(group, schema).subtitle], ['⚙ 25 executions', 'use this entity']);
+    assert.equal(describeNode(group, schema, {shown: 3}).subtitle, 'use this entity (3 in graph)');
+    assert.equal(measureNode(group, describeNode(group, schema), estimateTextWidth).h, HEX.H);
+    g.addConsumers(K('b1'), ['x1'], new Map([['x1', {WorkflowID: 'wf', WorkflowVersion: 1, Status: 'Running'}]]));
+    const x = describeNode(g.node(executionKey('x1')), schema);
+    assert.deepEqual([x.title, x.subtitle], ['⚙ wf v1', 'Running']);
+});

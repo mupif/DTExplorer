@@ -13,8 +13,12 @@
  *   leaves the link attributes out of the entities at the depth limit of a request (``max_level``), so those are
  *   loaded but not expanded.
  * - **execution** (key ``x|id``): a workflow execution. A stub is known from the ``meta.execution`` of an entity
- *   it produced; a loaded one has its record (``GET /api/executions/{id}``) and, expanded, the edges to all the
- *   roots of its ``EDMMapping``.
+ *   it produced, or as an execution using an entity; a loaded one has its record (``GET /api/executions/{id}``)
+ *   and, expanded, the edges to all the roots of its ``EDMMapping``. A stub may have a ``preview`` (its record,
+ *   read for a list) to show its workflow and status.
+ * - **group** (key ``g|db|id``): the executions using an entity as input when there are more than the explorer
+ *   draws (as in the interactive browser); the inspector lists them page by page, and those the user adds become
+ *   execution nodes.
  *
  * Edges
  * -----
@@ -23,8 +27,10 @@
  * - ``derived``: ``meta.upstream`` without ``meta.execution``: the entity was derived (cloned) from the upstream;
  * - ``parent``: ``meta.parent`` (labelled ``belongs to``), from the entity to its parent, only when the two are not
  *   linked otherwise (the API gives nested entities the entity they were reached from as parent);
- * - ``input``/``output``: entity → execution → entity. From ``meta`` (upstream → execution → entity) and from the
- *   ``EDMMapping`` of a loaded execution (labelled with the root name). A root is an output when the execution
+ * - ``input``/``output``: entity → execution → entity. From ``meta`` (upstream → execution → entity), from the
+ *   ``EDMMapping`` of a loaded execution (labelled with the root name), and from the executions found using an
+ *   entity (``mergeConsumers``; not when the execution produced the entity, i.e. updated it in place).
+ * - ``uses``: entity → group of the executions using it. A root is an output when the execution
  *   creates it (``createFrom`` or ``createNew``, see ``EDMMapping_Model.isOutput`` of MuPIF DB) or writes to it
  *   (an ``OutputsData`` item whose ``EDMPath`` starts with its name); otherwise, or when an ``InputsData`` item
  *   reads from it, it is an input. An entity both read and written (updated in place) gets only the output edge.
@@ -76,6 +82,7 @@ export function executionKey(id){
  * @property {boolean} expanded - its links are in the graph
  * @property {Object|null} meta - ``meta`` of the entity (loaded only)
  * @property {Object|null} data - its attributes; links as IDs (an ID, or a list of IDs); loaded only
+ * @property {?{total: number}} consumers - the executions using it were looked up (their total), else null
  * @property {number} rev
  */
 
@@ -88,13 +95,28 @@ export function executionKey(id){
  * @property {'stub'|'loaded'} state
  * @property {boolean} expanded - the roots of its ``EDMMapping`` are in the graph
  * @property {Object|null} record - the execution record (loaded only)
+ * @property {Object|null} preview - its record when read for a list, while the node is a stub
+ * @property {number} rev
+ */
+
+/**
+ * @typedef {Object} GroupNode
+ * @property {string} key
+ * @property {'group'} kind
+ * @property {string} db - database of the entity
+ * @property {string} id - ID of the entity
+ * @property {string} type - type of the entity
+ * @property {string} entity - key of the entity
+ * @property {number} total - number of executions using the entity
+ * @property {'loaded'} state
+ * @property {false} expanded
  * @property {number} rev
  */
 
 /**
  * @typedef {Object} Edge
  * @property {string} key
- * @property {'link'|'derived'|'parent'|'input'|'output'} kind
+ * @property {'link'|'derived'|'parent'|'input'|'output'|'uses'} kind
  * @property {string} source - node key
  * @property {string} target - node key
  * @property {string} label
@@ -102,6 +124,24 @@ export function executionKey(id){
  * @property {number|null} index - position in a list link (``link`` edges of lists)
  * @property {Set<string>} origins - keys of the nodes whose data gave the edge
  */
+
+/**
+ * @param {string} db
+ * @param {string} id - entity ID
+ * @returns {string} key of the group of the executions using an entity
+ */
+export function groupKey(db, id){
+    return `g|${db}|${id}`;
+}
+
+/**
+ * @param {string} entityKey
+ * @returns {string} the origin of the edges of the executions found using an entity (not the entity itself: they
+ *     stay when the entity is read again)
+ */
+function consumersOrigin(entityKey){
+    return `c|${entityKey}`;
+}
 
 /**
  * @param {*} value
@@ -309,10 +349,73 @@ export class GraphModel{
         const node = this.nodes.get(key);
         if(!node) return [];
         this.#removeOrigin(key);
+        this.#removeOrigin(consumersOrigin(key));
         if(node.kind === 'entity') Object.assign(node, {state: 'stub', data: null, meta: null, consumers: null});
         node.expanded = false;
         node.rev++;
         return this.#dropIsolated(new Set([key]));
+    }
+
+    /**
+     * Show the executions using an entity as input (``executions_using_entity``): each as an execution node linked
+     * from the entity, or, *grouped*, one group node (the interactive browser groups more than 10).
+     *
+     * @param {string} key - the entity
+     * @param {string[]} ids - executions to show as nodes (not grouped)
+     * @param {number} total - number of executions using the entity
+     * @param {{grouped?: boolean, records?: Map<string, Object>}} [options] - *records*: execution records read
+     *     (stubs show their workflow and status)
+     */
+    mergeConsumers(key, ids, total, {grouped = false, records = new Map()} = {}){
+        const ent = this.nodes.get(key);
+        if(ent?.kind !== 'entity') throw new Error(`No entity ${key}.`);
+        ent.consumers = {total};
+        ent.rev++;
+        if(grouped){
+            const gkey = groupKey(ent.db, ent.id);
+            let group = this.nodes.get(gkey);
+            if(!group){
+                group = {key: gkey, kind: 'group', db: ent.db, id: ent.id, type: ent.type, entity: key, total, state: 'loaded',
+                    expanded: false, rev: 0};
+                this.nodes.set(gkey, group);
+            }
+            group.total = total;
+            group.rev++;
+            this.#edge('uses', key, gkey, consumersOrigin(key));
+        }else{
+            this.addConsumers(key, ids, records);
+        }
+        this.#dropIsolated();
+    }
+
+    /**
+     * Add executions using an entity as nodes (all of them, or those chosen from the list of its group).
+     *
+     * @param {string} key - the entity
+     * @param {string[]} ids
+     * @param {Map<string, Object>} [records] - execution records read
+     */
+    addConsumers(key, ids, records = new Map()){
+        const ent = this.nodes.get(key);
+        for(const id of ids){
+            const exec = this.#execution(id, ent.db);
+            if(exec.state !== 'loaded' && records.has(id) && exec.preview !== records.get(id)){
+                exec.preview = records.get(id);
+                exec.rev++;
+            }
+            // not when the execution produced the entity (updated in place)
+            if(!this.edges.has(`o|${exec.key}|${key}`)) this.#edge('input', key, exec.key, consumersOrigin(key));
+        }
+        const group = this.nodes.get(groupKey(ent.db, ent.id));
+        if(group) group.rev++;
+    }
+
+    /**
+     * @param {string} key - an entity
+     * @returns {ExecutionNode[]} the executions in the graph using it as input
+     */
+    consumersShown(key){
+        return [...this.edges.values()].filter(e => e.source === key && e.kind === 'input').map(e => this.nodes.get(e.target));
     }
 
     /** Remove everything (a new start). */
@@ -428,7 +531,7 @@ export class GraphModel{
         let node = this.nodes.get(key);
         if(!node){
             node = {key, kind: 'entity', db, id, type: type || UNKNOWN_TYPE, state: 'stub', expanded: false,
-                meta: null, data: null, rev: 0};
+                meta: null, data: null, consumers: null, rev: 0};
             this.nodes.set(key, node);
         }else if(node.type === UNKNOWN_TYPE && type && type !== UNKNOWN_TYPE){
             node.type = type;
@@ -448,7 +551,7 @@ export class GraphModel{
         const key = executionKey(id);
         let node = this.nodes.get(key);
         if(!node){
-            node = {key, kind: 'execution', id, db: db || '', state: 'stub', expanded: false, record: null, rev: 0};
+            node = {key, kind: 'execution', id, db: db || '', state: 'stub', expanded: false, record: null, preview: null, rev: 0};
             this.nodes.set(key, node);
         }else if(!node.db && db){
             node.db = db;

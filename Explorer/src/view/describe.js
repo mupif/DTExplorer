@@ -10,7 +10,9 @@
  *   expanded. A box with many values can be folded: it then shows its links and one summary row for its values.
  * - A **stub** (an entity known only by its ID) is a header without rows.
  * - An **execution** is a hexagon with two lines: ``⚙ Workflow vN`` and the status (``⚙ Execution`` and the short
- *   ID while not loaded).
+ *   ID while nothing is known of it; a stub read for a list already shows its workflow and status).
+ * - A **group** of the executions using an entity is a double-outlined hexagon: ``⚙ N executions`` /
+ *   ``use this entity`` and how many of them are in the graph.
  *
  * The module has no DOM dependency: text widths come from a measuring function given by the caller (the canvas
  * measures with the browser's text metrics, the tests with an estimate).
@@ -97,12 +99,15 @@ function entityRows(node, schema){
  *
  * @param {import('../graph/GraphModel.js').EntityNode|import('../graph/GraphModel.js').ExecutionNode} node
  * @param {?import('../model/Schema.js').Schema} schema - schema of the entity's database
- * @param {{folded?: boolean}} [options] - *folded*: show the links and one summary row for the values
+ * @param {{folded?: boolean, shown?: number}} [options] - *folded*: show the links and one summary row for the
+ *     values; *shown*: for a group, how many of its executions are in the graph
  * @returns {NodeDescription}
  */
-export function describeNode(node, schema, {folded = false} = {}){
+export function describeNode(node, schema, {folded = false, shown = 0} = {}){
+    if(node.kind === 'group')
+        return {title: `⚙ ${node.total} executions`, subtitle: `use this entity${shown ? ` (${shown} in graph)` : ''}`, rows: [], values: 0};
     if(node.kind === 'execution'){
-        const r = node.record;
+        const r = node.record ?? node.preview;
         return r
             ? {title: `⚙ ${r.WorkflowID ?? '?'} v${r.WorkflowVersion ?? '?'}`, subtitle: r.Status ?? '', rows: [], values: 0}
             : {title: '⚙ Execution', subtitle: shortId(node.id), rows: [], values: 0};
@@ -112,10 +117,10 @@ export function describeNode(node, schema, {folded = false} = {}){
     const rows = entityRows(node, schema);
     const hidden = rows.filter(r => r.link === null).map(r => r.name);
     if(!folded || hidden.length === 0) return {...head, rows, values: hidden.length};
-    const shown = rows.filter(r => r.link !== null);
-    shown.push({name: null, text: `… ${hidden.length} value${hidden.length > 1 ? 's' : ''}`, full: hidden.join(', '),
+    const kept = rows.filter(r => r.link !== null);
+    kept.push({name: null, text: `… ${hidden.length} value${hidden.length > 1 ? 's' : ''}`, full: hidden.join(', '),
         link: null, summary: true, hidden});
-    return {...head, rows: shown, values: hidden.length};
+    return {...head, rows: kept, values: hidden.length};
 }
 
 /**
@@ -135,7 +140,7 @@ function roundUp(v){
  * @returns {{w: number, h: number}}
  */
 export function measureNode(node, desc, measure){
-    if(node.kind === 'execution'){
+    if(node.kind === 'execution' || node.kind === 'group'){
         const textW = Math.max(measure(desc.title, HEX.TITLE_FONT, true), measure(desc.subtitle, HEX.FONT, false));
         return {w: roundUp(Math.max(HEX.MIN_W, textW + 2 * HEX.PAD)), h: HEX.H};
     }
