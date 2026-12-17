@@ -115,7 +115,12 @@ export async function openEntityDialog(api, {db = null, type = null} = {}){
     };
     dbSelect.addEventListener('change', () => loadTypes());
     typeSelect.addEventListener('change', () => { page = 1; loadPage(); });
-    typed.input.addEventListener('input', () => { if(typed.input.value.trim()) choose(null, null); });
+    // typing an ID replaces the entity chosen in the list (the typed text stays)
+    typed.input.addEventListener('input', () => {
+        if(!typed.input.value.trim()) return;
+        chosenId = null;
+        for(const e of list.children) e.classList.remove('chosen');
+    });
 
     const body = h('div', {className: 'dialog-body open-entity'},
         h('label', {className: 'dialog-field'}, h('span', {textContent: 'Database'}), dbSelect),
