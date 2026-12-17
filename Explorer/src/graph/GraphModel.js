@@ -1,0 +1,520 @@
+/**
+ * The explored graph of a Digital Twin: the entities and executions shown, and the relations between them.
+ *
+ * DTExplorer starts from one entity (or a few) and grows the graph as the user expands nodes. This module holds
+ * that graph without any drawing (no DOM, no JointJS), so that it can be tested in Node; ``GraphView`` draws it.
+ * It replaces ``parseToCytoscape``, ``mergeIntoGraph`` and ``parseExecution`` of the former DynamicVisualizer.
+ *
+ * Nodes
+ * -----
+ * - **entity** (key ``e|db|id``): an entity of an EDM database. A *stub* is known only by its ID and type (it is
+ *   linked from a shown entity, is the upstream of one, or is a root of an execution); a *loaded* entity has its
+ *   attributes (``data``) and ``meta``. A loaded entity is *expanded* when its links are in the graph: the API
+ *   leaves the link attributes out of the entities at the depth limit of a request (``max_level``), so those are
+ *   loaded but not expanded.
+ * - **execution** (key ``x|id``): a workflow execution. A stub is known from the ``meta.execution`` of an entity
+ *   it produced; a loaded one has its record (``GET /api/executions/{id}``) and, expanded, the edges to all the
+ *   roots of its ``EDMMapping``.
+ *
+ * Edges
+ * -----
+ * - ``link``: a link attribute, from the entity holding it to the linked entity; one edge for every item of a
+ *   list link (labelled ``name[i]``);
+ * - ``derived``: ``meta.upstream`` without ``meta.execution``: the entity was derived (cloned) from the upstream;
+ * - ``input``/``output``: entity → execution → entity. From ``meta`` (upstream → execution → entity) and from the
+ *   ``EDMMapping`` of a loaded execution (labelled with the root name). A root is an output when the execution
+ *   creates it (``createFrom`` or ``createNew``, see ``EDMMapping_Model.isOutput`` of MuPIF DB) or writes to it
+ *   (an ``OutputsData`` item whose ``EDMPath`` starts with its name); otherwise, or when an ``InputsData`` item
+ *   reads from it, it is an input. An entity both read and written (updated in place) gets only the output edge.
+ *
+ * Every edge remembers the nodes whose data gave it (``origins``): collapsing a node removes what it gave, and an
+ * edge given by two nodes (e.g. an execution output known from both the execution and the entity) stays until both
+ * are collapsed.
+ *
+ * Roots and pruning
+ * -----------------
+ * The entities the user opened are *roots*. After every change, nodes no longer connected (in either direction)
+ * to a root are removed, e.g. the descendants of a collapsed entity unless something else still shows them.
+ *
+ * Every node has a revision number ``rev``, increased whenever it changes, so that the view redraws only what
+ * changed.
+ */
+
+/** Type of a stub whose type is not known (e.g. a root of an execution without ``EDMEntity``). @type {string} */
+export const UNKNOWN_TYPE = 'Unknown';
+
+/**
+ * @param {string} db
+ * @param {string} id
+ * @returns {string} key of the node of an entity
+ */
+export function entityKey(db, id){
+    return `e|${db}|${id}`;
+}
+
+/**
+ * @param {string} id - execution ID
+ * @returns {string} key of the node of an execution
+ */
+export function executionKey(id){
+    return `x|${id}`;
+}
+
+/**
+ * @typedef {Object} EntityNode
+ * @property {string} key
+ * @property {'entity'} kind
+ * @property {string} db
+ * @property {string} id
+ * @property {string} type - entity type (``Unknown`` for a stub whose type is not known)
+ * @property {'stub'|'loaded'} state
+ * @property {boolean} expanded - its links are in the graph
+ * @property {Object|null} meta - ``meta`` of the entity (loaded only)
+ * @property {Object|null} data - its attributes; links as IDs (an ID, or a list of IDs); loaded only
+ * @property {number} rev
+ */
+
+/**
+ * @typedef {Object} ExecutionNode
+ * @property {string} key
+ * @property {'execution'} kind
+ * @property {string} id
+ * @property {string} db - database of the entity it was found from (default of its ``EDMMapping`` roots)
+ * @property {'stub'|'loaded'} state
+ * @property {boolean} expanded - the roots of its ``EDMMapping`` are in the graph
+ * @property {Object|null} record - the execution record (loaded only)
+ * @property {number} rev
+ */
+
+/**
+ * @typedef {Object} Edge
+ * @property {string} key
+ * @property {'link'|'derived'|'input'|'output'} kind
+ * @property {string} source - node key
+ * @property {string} target - node key
+ * @property {string} label
+ * @property {string|null} attribute - the link attribute (``link`` edges)
+ * @property {number|null} index - position in a list link (``link`` edges of lists)
+ * @property {Set<string>} origins - keys of the nodes whose data gave the edge
+ */
+
+/**
+ * @param {*} value
+ * @returns {boolean} whether *value* is an entity as the API returns it (an object with ``meta.id``)
+ */
+function isEntityJSON(value){
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+        && value.meta !== null && typeof value.meta === 'object' && typeof value.meta.id === 'string';
+}
+
+/**
+ * The link target type of an attribute.
+ *
+ * @param {import('../model/Schema.js').Schema|null} schema
+ * @param {string} type
+ * @param {string} name
+ * @returns {string|null} the linked type, or null if the schema does not know the attribute as a link
+ */
+function linkTarget(schema, type, name){
+    const attr = schema?.types?.get(type)?.get(name);
+    return attr && attr.link != null ? attr.link : null;
+}
+
+/**
+ * @param {*} ref - ``id``/``ids`` holder (an ``EDMMapping`` item, or the former ``createNew`` model)
+ * @returns {string[]} the IDs it holds
+ */
+function refIds(ref){
+    if(!ref || typeof ref !== 'object') return [];
+    return [ref.id, ...(Array.isArray(ref.ids) ? ref.ids : [])].filter(id => typeof id === 'string' && id);
+}
+
+/**
+ * @param {Object[]|null|undefined} items - ``InputsData``/``OutputsData`` of an execution record
+ * @returns {Set<string>} the root names their ``EDMPath`` starts with
+ */
+function pathRoots(items){
+    return new Set((items || []).filter(item => item && item.EDMPath).map(item => String(item.EDMPath).split('.')[0]));
+}
+
+/**
+ * How an execution uses its ``EDMMapping`` roots.
+ *
+ * @param {Object} record - execution record
+ * @returns {{name: string, type: string, db: string, inputs: string[], outputs: string[]}[]} for every root, the
+ *     IDs of the entities it reads (inputs) and creates or writes (outputs); an ID is never in both
+ */
+export function executionRoots(record){
+    const reads = pathRoots(record.InputsData);
+    const writes = pathRoots(record.OutputsData);
+    return (record.EDMMapping || []).map(mapping => {
+        const created = mapping.createFrom != null || mapping.createNew != null;
+        const isOutput = created || writes.has(mapping.Name);
+        const isInput = reads.has(mapping.Name) || !isOutput;
+        const ids = refIds(mapping);
+        // Records of the former model kept the IDs of created entities in createNew.
+        const outputs = isOutput ? [...new Set([...ids, ...refIds(mapping.createNew)])] : [];
+        const inputs = isInput ? ids.filter(id => !outputs.includes(id)) : [];
+        return {name: mapping.Name || '', type: mapping.EDMEntity || UNKNOWN_TYPE, db: mapping.DBName || '', inputs, outputs};
+    });
+}
+
+/** The explored graph. */
+export class GraphModel{
+    constructor(){
+        /** @type {Map<string, EntityNode|ExecutionNode>} */
+        this.nodes = new Map();
+        /** @type {Map<string, Edge>} */
+        this.edges = new Map();
+        /** Keys of the entities the user opened. @type {Set<string>} */
+        this.roots = new Set();
+    }
+
+    /**
+     * @param {string} key
+     * @returns {EntityNode|ExecutionNode|undefined}
+     */
+    node(key){
+        return this.nodes.get(key);
+    }
+
+    /**
+     * @param {string} key
+     * @returns {Edge|undefined}
+     */
+    edge(key){
+        return this.edges.get(key);
+    }
+
+    /**
+     * @param {string} key - node key
+     * @returns {{incoming: Edge[], outgoing: Edge[]}} the edges of a node
+     */
+    edgesOf(key){
+        const incoming = [], outgoing = [];
+        for(const edge of this.edges.values()){
+            if(edge.target === key) incoming.push(edge);
+            if(edge.source === key) outgoing.push(edge);
+        }
+        return {incoming, outgoing};
+    }
+
+    /**
+     * The shown entities with an ID (in any database; normally one).
+     *
+     * @param {string} id
+     * @returns {EntityNode[]}
+     */
+    findEntities(id){
+        return [...this.nodes.values()].filter(n => n.kind === 'entity' && n.id === id);
+    }
+
+    /**
+     * The node an ID stands for: an entity (preferably of *db*) or an execution.
+     *
+     * @param {string} id
+     * @param {string} [db]
+     * @returns {EntityNode|ExecutionNode|undefined}
+     */
+    findById(id, db){
+        if(db && this.nodes.has(entityKey(db, id))) return this.nodes.get(entityKey(db, id));
+        return this.findEntities(id)[0] || this.nodes.get(executionKey(id));
+    }
+
+    /**
+     * Show an entity the user opened (a stub until it is loaded), kept whatever is collapsed.
+     *
+     * @param {string} db
+     * @param {string} type
+     * @param {string} id
+     * @returns {string} its key
+     */
+    addRoot(db, type, id){
+        const node = this.#entity(db, id, type);
+        this.roots.add(node.key);
+        return node.key;
+    }
+
+    /**
+     * Merge an entity read from ``GET /api/EDM/{db}/{type}/{id}?max_level=depth`` (with ``meta``, without
+     * ``tracking``): the entity and the linked entities it contains become loaded nodes (stubs are upgraded,
+     * nothing is duplicated), linked IDs (``shallow``) become stubs, ``meta.upstream``/``meta.execution`` give
+     * their edges and stubs.
+     *
+     * @param {string} db
+     * @param {import('../model/Schema.js').Schema|null} schema - schema of *db* (gives link attributes and the
+     *     types of linked stubs)
+     * @param {Object} json - the entity
+     * @param {{depth?: number, root?: boolean}} [options] - *depth*: the ``max_level`` of the request (negative:
+     *     no limit; entities at this depth come without their links); *root*: the entity is one the user opened
+     * @returns {string} key of the entity
+     */
+    mergeEntity(db, schema, json, {depth = -1, root = false} = {}){
+        if(!isEntityJSON(json)) throw new Error('Not an entity (no meta.id).');
+        const visited = new Map();
+        const key = this.#mergeEntity(db, schema, json, 0, depth, visited);
+        if(root) this.roots.add(key);
+        this.#prune();
+        return key;
+    }
+
+    /**
+     * Merge an execution record (``GET /api/executions/{id}``): the node becomes loaded and expanded, with an edge
+     * to or from every root of its ``EDMMapping`` (stubs for roots not shown).
+     *
+     * @param {string} id - execution ID
+     * @param {Object} record - the execution record
+     * @param {string} [db] - database of roots without ``DBName`` (default: that of the execution node)
+     * @returns {string} key of the execution
+     */
+    mergeExecution(id, record, db = undefined){
+        const exec = this.#execution(id, db);
+        exec.state = 'loaded';
+        exec.record = record;
+        exec.expanded = true;
+        exec.rev++;
+        this.#removeOrigin(exec.key);
+        for(const root of executionRoots(record)){
+            const rootDb = root.db || exec.db;
+            for(const entityId of root.inputs){
+                const ent = this.#entity(rootDb, entityId, root.type);
+                this.#edge('input', ent.key, exec.key, exec.key, {label: root.name});
+            }
+            for(const entityId of root.outputs){
+                const ent = this.#entity(rootDb, entityId, root.type);
+                this.#edge('output', exec.key, ent.key, exec.key, {label: root.name});
+            }
+        }
+        this.#prune();
+        return exec.key;
+    }
+
+    /**
+     * Collapse a node: an entity hides its links, an execution its ``EDMMapping`` roots; the nodes no longer
+     * connected to a root are removed. The node keeps its data (it remains loaded).
+     *
+     * @param {string} key
+     * @returns {string[]} keys of the removed nodes
+     */
+    collapse(key){
+        const node = this.nodes.get(key);
+        if(!node) return [];
+        const kinds = node.kind === 'entity' ? ['link'] : ['input', 'output'];
+        this.#removeOrigin(key, kinds);
+        if(node.expanded){
+            node.expanded = false;
+            node.rev++;
+        }
+        return this.#prune();
+    }
+
+    /** Remove everything (a new start). */
+    clear(){
+        this.nodes.clear();
+        this.edges.clear();
+        this.roots.clear();
+    }
+
+    // --- internals ---
+
+    /**
+     * @param {string} db
+     * @param {import('../model/Schema.js').Schema|null} schema
+     * @param {Object} json
+     * @param {number} level - depth of *json* in the request
+     * @param {number} depth - the request's ``max_level``
+     * @param {Map<string, number>} visited - key → the lowest level the entity was merged at in this request
+     * @returns {string} key of the entity
+     */
+    #mergeEntity(db, schema, json, level, depth, visited){
+        const meta = json.meta;
+        const type = meta.type || UNKNOWN_TYPE;
+        const node = this.#entity(db, meta.id, type);
+        if(visited.has(node.key) && visited.get(node.key) <= level) return node.key;
+        visited.set(node.key, level);
+        const linksIncluded = depth < 0 || level < depth;
+
+        const data = {};
+        const links = [];
+        for(const [name, value] of Object.entries(json)){
+            if(name === 'meta') continue;
+            const target = linkTarget(schema, type, name);
+            const items = Array.isArray(value) ? value : [value];
+            const looksLinked = items.length > 0 && items.every(v => isEntityJSON(v) || v === null);
+            if(target === null && !(looksLinked && items.some(isEntityJSON))){
+                data[name] = value;
+                continue;
+            }
+            const ids = items.map((item, i) => {
+                const index = Array.isArray(value) ? i : null;
+                if(isEntityJSON(item)){
+                    links.push({name, index, item});
+                    return item.meta.id;
+                }
+                if(typeof item === 'string' && item){
+                    links.push({name, index, item: {meta: {id: item, type: target || UNKNOWN_TYPE}}, stub: true});
+                    return item;
+                }
+                return null;
+            });
+            data[name] = Array.isArray(value) ? ids : ids[0];
+        }
+
+        // Entities at the depth limit come without their link attributes: keep those known before.
+        if(!linksIncluded && node.data)
+            for(const [name, value] of Object.entries(node.data))
+                if(!(name in data) && linkTarget(schema, type, name) !== null) data[name] = value;
+
+        node.state = 'loaded';
+        node.type = type;
+        node.meta = {...meta};
+        node.data = data;
+        if(linksIncluded) node.expanded = true;
+        node.rev++;
+
+        this.#removeOrigin(node.key, ['derived', 'input', 'output']);
+        this.#metaEdges(node);
+
+        if(linksIncluded){
+            this.#removeOrigin(node.key, ['link']);
+            for(const {name, index, item, stub} of links){
+                const childKey = stub
+                    ? this.#entity(db, item.meta.id, item.meta.type).key
+                    : this.#mergeEntity(db, schema, item, level + 1, depth, visited);
+                this.#edge('link', node.key, childKey, node.key, {
+                    label: index === null ? name : `${name}[${index}]`, attribute: name, index});
+            }
+        }
+        return node.key;
+    }
+
+    /**
+     * Edges from ``meta.upstream`` and ``meta.execution`` of a loaded entity.
+     *
+     * @param {EntityNode} node
+     */
+    #metaEdges(node){
+        const {upstream, execution} = node.meta;
+        if(execution){
+            const exec = this.#execution(execution, node.db);
+            if(upstream) this.#edge('input', this.#entity(node.db, upstream, node.type).key, exec.key, node.key, {label: 'upstream'});
+            this.#edge('output', exec.key, node.key, node.key);
+        }else if(upstream){
+            this.#edge('derived', this.#entity(node.db, upstream, node.type).key, node.key, node.key, {label: 'derived from'});
+        }
+    }
+
+    /**
+     * The node of an entity, created as a stub if not shown.
+     *
+     * @param {string} db
+     * @param {string} id
+     * @param {string} type - known type (an existing stub of unknown type takes it)
+     * @returns {EntityNode}
+     */
+    #entity(db, id, type){
+        const key = entityKey(db, id);
+        let node = this.nodes.get(key);
+        if(!node){
+            node = {key, kind: 'entity', db, id, type: type || UNKNOWN_TYPE, state: 'stub', expanded: false,
+                meta: null, data: null, rev: 0};
+            this.nodes.set(key, node);
+        }else if(node.type === UNKNOWN_TYPE && type && type !== UNKNOWN_TYPE){
+            node.type = type;
+            node.rev++;
+        }
+        return node;
+    }
+
+    /**
+     * The node of an execution, created as a stub if not shown.
+     *
+     * @param {string} id
+     * @param {string} [db]
+     * @returns {ExecutionNode}
+     */
+    #execution(id, db){
+        const key = executionKey(id);
+        let node = this.nodes.get(key);
+        if(!node){
+            node = {key, kind: 'execution', id, db: db || '', state: 'stub', expanded: false, record: null, rev: 0};
+            this.nodes.set(key, node);
+        }else if(!node.db && db){
+            node.db = db;
+        }
+        return node;
+    }
+
+    /**
+     * Add an edge, or add an origin to an existing one.
+     *
+     * @param {Edge['kind']} kind
+     * @param {string} source
+     * @param {string} target
+     * @param {string} origin - key of the node whose data gives it
+     * @param {{label?: string, attribute?: string|null, index?: number|null}} [props]
+     * @returns {Edge}
+     */
+    #edge(kind, source, target, origin, {label = '', attribute = null, index = null} = {}){
+        const key = kind === 'link' ? `l|${source}|${attribute}|${index ?? ''}` : `${kind[0]}|${source}|${target}`;
+        let edge = this.edges.get(key);
+        if(!edge){
+            edge = {key, kind, source, target, label, attribute, index, origins: new Set()};
+            this.edges.set(key, edge);
+        }else if(label && !edge.label){
+            edge.label = label;
+        }else if(label && edge.label === 'upstream'){
+            edge.label = label;
+        }
+        edge.origins.add(origin);
+        return edge;
+    }
+
+    /**
+     * Withdraw what a node gave: edges left without any origin are removed.
+     *
+     * @param {string} origin - node key
+     * @param {Edge['kind'][]} [kinds] - only edges of these kinds (default: all)
+     */
+    #removeOrigin(origin, kinds = null){
+        for(const [key, edge] of this.edges){
+            if(kinds && !kinds.includes(edge.kind)) continue;
+            if(edge.origins.delete(origin) && edge.origins.size === 0) this.edges.delete(key);
+        }
+    }
+
+    /**
+     * Remove the nodes not connected to a root (nothing when there are no roots), with their edges.
+     *
+     * @returns {string[]} keys of the removed nodes
+     */
+    #prune(){
+        if(this.roots.size === 0) return [];
+        const neighbours = new Map();
+        const link = (a, b) => {
+            if(!neighbours.has(a)) neighbours.set(a, []);
+            neighbours.get(a).push(b);
+        };
+        for(const edge of this.edges.values()){
+            link(edge.source, edge.target);
+            link(edge.target, edge.source);
+        }
+        const reached = new Set();
+        const stack = [...this.roots].filter(key => this.nodes.has(key));
+        while(stack.length){
+            const key = stack.pop();
+            if(reached.has(key)) continue;
+            reached.add(key);
+            for(const next of neighbours.get(key) || []) if(!reached.has(next)) stack.push(next);
+        }
+        const removed = [];
+        for(const key of [...this.nodes.keys()])
+            if(!reached.has(key)){
+                this.nodes.delete(key);
+                removed.push(key);
+            }
+        for(const [key, edge] of this.edges)
+            if(!reached.has(edge.source) || !reached.has(edge.target)) this.edges.delete(key);
+        return removed;
+    }
+}
