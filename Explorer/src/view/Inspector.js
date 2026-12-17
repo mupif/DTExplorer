@@ -4,12 +4,16 @@
  *
  * - The header shows the type (or *Execution*, or the relation of an edge), the full ID and a *Copy* button.
  * - **Entity**: type, database, ID, state (loaded, expanded, stub — with the action loading or expanding it),
- *   upstream, the execution which produced it (its workflow and status once loaded, else *Load execution
- *   details*), the other keys of ``meta``.
+ *   parent, upstream, the execution which produced it (its workflow and status once loaded, else *Load execution
+ *   details*), *Used by* (*➡ Find executions*, or their number with links to them and to their list), the other
+ *   keys of ``meta``.
  * - **Execution**: workflow and version, status badge, who requested it, the dates, duration and attempts, its
  *   ``EDMMapping`` roots (inputs and outputs) and the tables of its inputs and outputs (an ``EDMPath`` of an entity
  *   in the graph is a link).
  * - **Edge**: the relation, its label and both ends.
+ * - **Group** of the executions using an entity: the executions page by page (only the records of the page shown
+ *   are read), with workflow, status and creation date; *+ Add* adds one to the graph, *+ Add this page* all of
+ *   the page; those in the graph are links. A page arriving after another element was selected is dropped.
  *
  * IDs of nodes in the graph are links: clicking one selects and centres the node (``onFocus``). The actions call
  * ``onActivate`` (load, expand) of the application.
@@ -18,7 +22,8 @@
  */
 import {h} from './Dialogs.js';
 import {JsonTree} from './JsonTree.js';
-import {executionRoots} from '../graph/GraphModel.js';
+import {executionRoots, executionKey} from '../graph/GraphModel.js';
+import {shortId} from '../data/format.js';
 import {showStatus} from './status.js';
 
 /**
@@ -52,7 +57,8 @@ export function formatDuration(ms){
 const NONE = '—';
 
 /** Names of the edge kinds. */
-const RELATIONS = {link: 'Link', derived: 'Derived from', parent: 'Belongs to', input: 'Execution input', output: 'Execution output'};
+const RELATIONS = {link: 'Link', derived: 'Derived from', parent: 'Belongs to', input: 'Execution input', output: 'Execution output',
+    uses: 'Used by executions'};
 
 export class Inspector{
     /**
@@ -61,12 +67,28 @@ export class Inspector{
      * @param {Object} hooks
      * @param {function(string): void} hooks.onFocus - select and centre a node (key)
      * @param {function(string): void} hooks.onActivate - load or expand a node (key)
+     * @param {function(string): void} [hooks.onFindConsumers] - find the executions using an entity (key)
+     * @param {function(string, number): Promise<{ids: string[], total: number, records: Map<string, Object>}>} [hooks.loadConsumerPage]
+     *     - a page of the executions of a group (key, page from 1)
+     * @param {function(string, string[]): void} [hooks.onAddConsumers] - add executions of a group (key, IDs) to the graph
+     * @param {function(Object): boolean} [hooks.canFindConsumers] - whether the executions using a node can be found
+     * @param {number} [hooks.pageSize] - executions per page of a group
      */
-    constructor(model, els, {onFocus, onActivate}){
+    constructor(model, els, {onFocus, onActivate, onFindConsumers = () => {}, loadConsumerPage = null, onAddConsumers = () => {},
+        canFindConsumers = () => false, pageSize = 20}){
         this.model = model;
         this.els = els;
         this.onFocus = onFocus;
         this.onActivate = onActivate;
+        this.onFindConsumers = onFindConsumers;
+        this.loadConsumerPage = loadConsumerPage;
+        this.onAddConsumers = onAddConsumers;
+        this.canFindConsumers = canFindConsumers;
+        this.pageSize = pageSize;
+        /** Page of the list shown for each group. @type {Map<string, number>} */
+        this.groupPages = new Map();
+        /** Increased by every selection: a page of a list arriving later is dropped. */
+        this.groupToken = 0;
         this.dataBox = h('div', {className: 'insp-data'});
         this.dataHint = h('p', {className: 'insp-hint'});
         els.data.replaceChildren(h('div', {className: 'insp-section'}, this.dataHint, this.dataBox));
@@ -89,6 +111,7 @@ export class Inspector{
      */
     show(sel){
         this.selection = sel;
+        this.groupToken++;
         const node = sel?.node !== undefined ? this.model.node(sel.node) : null;
         const edge = sel?.edge !== undefined ? this.model.edge(sel.edge) : null;
         if(node) this.showNode(node);
@@ -178,6 +201,7 @@ export class Inspector{
     /** @param {import('../graph/GraphModel.js').EntityNode|import('../graph/GraphModel.js').ExecutionNode} node */
     showNode(node){
         if(node.kind === 'execution') return this.showExecution(node);
+        if(node.kind === 'group') return this.showGroup(node);
         this.header(node.type, node.id, `Entity in ${node.db}`);
         const meta = node.meta ?? {};
         let state;
@@ -198,8 +222,10 @@ export class Inspector{
             ['Type', node.type],
             ['Database', node.db],
             ['State', state],
+            ['Parent', this.idLink(meta.parent, node.db)],
             ['Upstream', this.idLink(meta.upstream, node.db)],
             ['Execution', execution],
+            ['Used by', this.usedBy(node)],
             ...Object.keys(meta).filter(k => !known.includes(k)).map(k => [k, typeof meta[k] === 'object' ? JSON.stringify(meta[k]) : String(meta[k])]),
         ];
         const {incoming, outgoing} = this.model.edgesOf(node.key);
@@ -207,6 +233,76 @@ export class Inspector{
             h('p', {className: 'insp-hint', textContent: `${incoming.length} incoming, ${outgoing.length} outgoing edges shown`})));
         if(node.state === 'loaded') this.setData(node, null, () => ({meta: node.meta, ...node.data}));
         else this.setData(null, 'Not loaded yet: expand the entity (double click, + or the Load button) to read it.');
+    }
+
+    /**
+     * The executions using an entity as input: a button until they are looked up, then their number, a link to
+     * their list (grouped) and links to those in the graph.
+     *
+     * @param {import('../graph/GraphModel.js').EntityNode} node
+     * @returns {Node|string}
+     */
+    usedBy(node){
+        if(!node.consumers)
+            return this.canFindConsumers(node) ? this.action('➡ Find executions', () => this.onFindConsumers(node.key),
+                'Find the executions which used this entity as input') : '';
+        const n = node.consumers.total;
+        const box = h('div', {}, `${n} execution${n === 1 ? '' : 's'}`);
+        const group = [...this.model.nodes.values()].find(g => g.kind === 'group' && g.entity === node.key);
+        if(group) box.append(h('div', {className: 'meta-sub'}, h('a', {href: '#', className: 'id-link', textContent: 'Show list',
+            onclick: evt => { evt.preventDefault(); this.onFocus(group.key); }})));
+        for(const x of this.model.consumersShown(node.key)) box.append(h('div', {className: 'meta-sub'}, this.idLink(x.id)));
+        return box;
+    }
+
+    /**
+     * The list of a group of executions, one page at a time.
+     *
+     * @param {import('../graph/GraphModel.js').GroupNode} node
+     * @param {number} [page] - default: the page shown last
+     */
+    async showGroup(node, page = this.groupPages.get(node.key) ?? 1){
+        const token = ++this.groupToken;
+        this.groupPages.set(node.key, page);
+        this.header('Executions using an entity', null, `${node.type} ${node.id}`);
+        this.setData(null, 'The executions are listed on the Metadata tab.');
+        const summary = () => this.table([['Entity', this.idLink(node.id, node.db, `${node.type} ${node.id}`)], ['Executions', String(node.total)]]);
+        this.els.meta.replaceChildren(h('div', {className: 'insp-section'}, summary(), h('p', {className: 'insp-hint', textContent: 'Loading executions…'})));
+        let res;
+        try{
+            res = await this.loadConsumerPage(node.key, page);
+        }catch(err){
+            if(token === this.groupToken)
+                this.els.meta.replaceChildren(h('div', {className: 'insp-section'}, summary(),
+                    h('p', {className: 'insp-hint', textContent: `Failed to load the executions: ${err.message}`})));
+            return;
+        }
+        if(token !== this.groupToken) return;
+        const pages = Math.max(1, Math.ceil(res.total / this.pageSize));
+        const inGraph = id => this.model.nodes.has(executionKey(id));
+        const missing = res.ids.filter(id => !inGraph(id));
+        const rows = res.ids.map(id => {
+            const r = res.records.get(id);
+            const idCell = inGraph(id) ? this.idLink(id, undefined, shortId(id)) : h('code', {textContent: shortId(id)});
+            idCell.title = id;
+            return h('tr', {},
+                h('td', {}, idCell),
+                h('td', {}, r ? `${r.WorkflowID} ` : h('span', {className: 'muted', textContent: 'not available'}),
+                    r ? h('span', {className: 'muted', textContent: `v${r.WorkflowVersion}`}) : ''),
+                h('td', {}, r ? this.statusBadge(r.Status) : '—'),
+                h('td', {textContent: r ? formatDate(r.CreatedDate) || '—' : '—'}),
+                h('td', {}, inGraph(id) ? h('span', {className: 'muted', textContent: 'in graph'})
+                    : this.action('+ Add', () => this.onAddConsumers(node.key, [id]), 'Add the execution to the graph')));
+        });
+        const pager = h('div', {className: 'pager'},
+            Object.assign(this.action('‹ Prev', () => this.showGroup(node, page - 1)), {disabled: page <= 1}),
+            h('span', {textContent: `Page ${page} / ${pages}`}),
+            Object.assign(this.action('Next ›', () => this.showGroup(node, page + 1)), {disabled: page >= pages}),
+            ...(missing.length ? [this.action('+ Add this page', () => this.onAddConsumers(node.key, missing), 'Add the executions of this page to the graph')] : []));
+        this.els.meta.replaceChildren(h('div', {className: 'insp-section'}, summary(), pager,
+            h('table', {className: 'io-table consumers'},
+                h('thead', {}, h('tr', {}, ...['Execution', 'Workflow', 'Status', 'Created', ''].map(t => h('th', {textContent: t})))),
+                h('tbody', {}, ...rows))));
     }
 
     /** @param {import('../graph/GraphModel.js').ExecutionNode} node */

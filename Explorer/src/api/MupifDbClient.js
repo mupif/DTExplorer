@@ -1,5 +1,5 @@
 /**
- * Copied from EDMEditor (src/api/MupifDbClient.js, commit 45fbae8).
+ * Copied from EDMEditor (src/api/MupifDbClient.js, commit 45fbae8); changed: errors obtaining a token are marked ``auth``.
  *
  * Client of the MuPIF DB REST API for the EDM editor.
  *
@@ -145,7 +145,11 @@ export class MupifDbClient{
                 }
             }
             return this.token;
-        })().finally(() => { this.tokenPromise = null; });
+        })().catch(err => {
+            // the session cannot be renewed (e.g. the password changed): the application asks to sign in again
+            err.auth = true;
+            throw err;
+        }).finally(() => { this.tokenPromise = null; });
         return this.tokenPromise;
     }
 

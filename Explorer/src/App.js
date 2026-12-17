@@ -4,10 +4,15 @@
  * Commands (menus, toolbar, keyboard): open an entity (``Ctrl+O``), clear the graph, sign out; fit, arrange,
  * minimap, sidebar, theme; the depth of reading (toolbar). On the canvas a node is *activated* by its +/− button or
  * a double click: a stub or an entity whose links are not shown is read (to the chosen depth) and merged, an
- * expanded entity is collapsed; an execution is loaded (``GET executions/{id}``), collapsed or expanded again. The
- * context menu offers the same and *Inspect*, *Center*.
+ * expanded entity is collapsed (unloaded); an execution is loaded (``GET executions/{id}``) and its inputs and
+ * outputs shown. The context menu offers the same, *Find executions using this entity*, *Inspect* and *Center*.
  *
- * Everything read goes through ``ExplorerApi`` (read-only). Signing in is asked when it is first needed.
+ * The functions follow the interactive browser (DynamicVisualizer): the executions using an entity are drawn as
+ * nodes up to ``CONSUMERS_SHOWN_DIRECTLY``, more as one group node whose inspector lists them
+ * ``CONSUMERS_PAGE_SIZE`` at a time (only the records of the page shown are read) and adds those chosen.
+ *
+ * Everything read goes through ``ExplorerApi`` (read-only). Signing in is asked when it is first needed, and again
+ * when the session cannot be renewed (the graph is kept and the request repeated).
  */
 import {GraphModel} from './graph/GraphModel.js';
 import {ExplorerApi} from './api/ExplorerApi.js';
@@ -20,6 +25,15 @@ import {openContextMenu} from './view/ContextMenu.js';
 import {showStatus} from './view/status.js';
 import {signInDialog, openEntityDialog} from './view/ExplorerDialogs.js';
 import {UNKNOWN_TYPE} from './graph/GraphModel.js';
+import {CONSUMERS_SHOWN_DIRECTLY, CONSUMERS_PAGE_SIZE} from './config.js';
+
+/**
+ * @param {?Object} node
+ * @returns {boolean} whether the executions using it can be looked up (an entity of known type)
+ */
+export function canFindConsumers(node){
+    return node?.kind === 'entity' && node.type !== UNKNOWN_TYPE;
+}
 
 /** Choices of the depth of reading (``max_level``): label, value. */
 export const DEPTHS = [['1 level', 1], ['2 levels', 2], ['3 levels', 3], ['5 levels', 5], ['all', -1]];
@@ -47,6 +61,11 @@ export class App{
         this.inspector = new Inspector(this.model, panes, {
             onFocus: key => this.focus(key),
             onActivate: key => this.activate(key),
+            onFindConsumers: key => this.findConsumers(key),
+            loadConsumerPage: (key, page) => this.consumerPage(key, page),
+            onAddConsumers: (key, ids) => this.addGroupConsumers(key, ids),
+            canFindConsumers,
+            pageSize: CONSUMERS_PAGE_SIZE,
         });
         this.shell = new AppShell(document.getElementById('menus'), this.menus(), id => this.run(id));
         this.createToolbar();
@@ -184,15 +203,18 @@ export class App{
     }
 
     /**
-     * The reads of the signed-in user; asks to sign in if needed.
+     * The reads of the signed-in user; asks to sign in if needed (the schemas and execution records read are kept
+     * when signing in again).
      *
+     * @param {string} [reason] - why signing in is asked (e.g. the session ended)
      * @returns {Promise<?ExplorerApi>} null if the user cancelled
      */
-    async signedIn(){
+    async signedIn(reason = ''){
         if(this.api?.client.isLoggedIn()) return this.api;
-        const client = await signInDialog(this.apiUrl);
+        const client = await signInDialog(this.apiUrl, reason);
         if(!client) return null;
-        this.api = new ExplorerApi(client);
+        if(this.api) this.api.client = client;
+        else this.api = new ExplorerApi(client);
         this.updateTitle();
         return this.api;
     }
@@ -208,7 +230,16 @@ export class App{
         this.busy++;
         document.body.classList.add('busy');
         try{
-            return await job();
+            try{
+                return await job();
+            }catch(err){
+                if(!err.auth) throw err;
+                // the session could not be renewed: sign in again (the graph stays) and repeat the request once
+                this.api.client.logout();
+                this.updateTitle();
+                if(!await this.signedIn(`Your session ended (${err.message}). Sign in again to continue.`)) throw err;
+                return await job();
+            }
         }catch(err){
             showStatus(`${what}: ${err.message}`, {error: true});
             return undefined;
@@ -282,7 +313,10 @@ export class App{
             this.model.mergeEntity(node.db, schema, json, {depth: this.depth});
             return true;
         });
-        if(ok) this.changed(key, before);
+        if(ok){
+            this.changed(key, before);
+            this.view.select({node: key});
+        }
     }
 
     /**
@@ -304,7 +338,78 @@ export class App{
                 .map(db => api.schema(db).catch(() => null)));
             return true;
         });
-        if(ok) this.changed(key, before);
+        if(ok){
+            this.changed(key, before);
+            this.view.select({node: key});
+        }
+    }
+
+    /**
+     * Find the executions using an entity as input: up to ``CONSUMERS_SHOWN_DIRECTLY`` become nodes (their records
+     * are read, for their labels), more one group node listing them.
+     *
+     * @param {string} key - an entity
+     */
+    async findConsumers(key){
+        const node = this.model.node(key);
+        if(!canFindConsumers(node)) return;
+        const api = await this.signedIn();
+        if(!api) return;
+        const before = new Set(this.model.nodes.keys());
+        const ok = await this.request(`Cannot find the executions using ${node.type} ${node.id}`, async () => {
+            const {collection, pagination} = await api.executionsUsingEntity(node.db, node.type, node.id, 1, CONSUMERS_SHOWN_DIRECTLY);
+            const total = pagination.totalCount;
+            if(total <= CONSUMERS_SHOWN_DIRECTLY)
+                this.model.mergeConsumers(key, collection, total, {records: await api.getExecutions(collection)});
+            else
+                this.model.mergeConsumers(key, [], total, {grouped: true});
+            return true;
+        });
+        if(ok){
+            this.changed(key, before);
+            this.view.select({node: key});
+            showStatus(`${node.consumers.total} execution${node.consumers.total === 1 ? '' : 's'} using ${node.type} ${node.id}`);
+        }
+    }
+
+    /**
+     * A page of the list of a group of executions (the inspector shows it): their IDs and records.
+     *
+     * @param {string} key - the group
+     * @param {number} page - from 1
+     * @returns {Promise<{ids: string[], total: number, records: Map<string, Object>}>}
+     * @throws {Error} if it cannot be read
+     */
+    async consumerPage(key, page){
+        const group = this.model.node(key);
+        let result = null;
+        await this.request('Cannot list the executions', async () => {
+            const api = await this.signedIn();
+            if(!api) throw new Error('Not signed in.');
+            const {collection, pagination} = await api.executionsUsingEntity(group.db, group.type, group.id, page, CONSUMERS_PAGE_SIZE);
+            result = {ids: collection, total: pagination.totalCount, records: await api.getExecutions(collection)};
+        });
+        if(!result) throw new Error('The executions cannot be listed (see the message below).');
+        if(result.total !== group.total){
+            group.total = result.total;
+            group.rev++;
+            this.view.render();
+        }
+        return result;
+    }
+
+    /**
+     * Add executions chosen from the list of a group to the graph.
+     *
+     * @param {string} key - the group
+     * @param {string[]} ids
+     */
+    addGroupConsumers(key, ids){
+        const group = this.model.node(key);
+        const before = new Set(this.model.nodes.keys());
+        const records = new Map(ids.map(id => [id, this.api?.cachedExecution(id)]).filter(([, r]) => r));
+        this.model.addConsumers(group.entity, ids, records);
+        this.changed(key, before);
     }
 
     /**
@@ -370,11 +475,18 @@ export class App{
             const node = this.model.node(target.node);
             const key = node.key;
             const items = [];
+            if(node.kind === 'group'){
+                return [
+                    {label: 'Inspect (list the executions)', action: () => { this.view.select({node: key}); this.showTab('metadata'); }},
+                    {label: 'Center', action: () => this.view.center(key)},
+                ];
+            }
             if(node.kind === 'entity'){
                 if(!node.expanded)
                     items.push({label: node.state === 'loaded' ? 'Expand (read the links)' : 'Fetch and expand', action: () => this.expandEntity(key),
                         disabled: node.type === UNKNOWN_TYPE});
                 if(node.state === 'loaded') items.push({label: 'Collapse (unload)', action: () => this.collapse(key)});
+                if(canFindConsumers(node)) items.push({label: 'Find executions using this entity', action: () => this.findConsumers(key)});
                 if(node.meta?.execution){
                     const x = this.model.findById(node.meta.execution);
                     if(x && x.state !== 'loaded') items.push({label: 'Load execution details', action: () => this.expandExecution(x.key)});

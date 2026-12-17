@@ -296,3 +296,9 @@ td code, .entity-item code { font-size: 12px; }
 .entity-item.chosen { background: var(--accent); color: #ffffff; }
 .entity-item.chosen .muted { color: #ffffff; }
 .entity-pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+
+/* list of the executions of a group (inspector) */
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 6px; font-size: 12px; }
+.pager button, .io-table td button { padding: 1px 8px; font-size: 12px; }
+.io-table.consumers { font-size: 11px; }
+.io-table.consumers td:first-child, .io-table.consumers td:nth-child(3), .io-table.consumers td:last-child { white-space: nowrap; }
