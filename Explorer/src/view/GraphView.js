@@ -249,10 +249,16 @@ export class GraphView{
      * Move the view so that a node is in the middle of the canvas.
      *
      * @param {string} key
+     * @param {{zoom?: ?number}} [options] - *zoom*: also set the zoom factor (the links of the inspector zoom to 1.5, as
+     *     the interactive browser)
      */
-    center(key){
+    center(key, {zoom = null} = {}){
         const cell = this.graph.getCell(key);
         if(!cell) return;
+        if(zoom !== null){
+            this.paper.scale(zoom, zoom);
+            this.zoom.onChange?.(zoom);
+        }
         const c = cell.getBBox().center();
         const rect = this.paper.el.getBoundingClientRect();
         const s = this.paper.scale().sx;

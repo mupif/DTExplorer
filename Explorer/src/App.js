@@ -35,6 +35,9 @@ export function canFindConsumers(node){
     return node?.kind === 'entity' && node.type !== UNKNOWN_TYPE;
 }
 
+/** Zoom factor of the links of the inspector to a node (as the interactive browser). */
+export const FOCUS_ZOOM = 1.5;
+
 /** Choices of the depth of reading (``max_level``): label, value. */
 export const DEPTHS = [['1 level', 1], ['2 levels', 2], ['3 levels', 3], ['5 levels', 5], ['all', -1]];
 
@@ -59,7 +62,7 @@ export class App{
         this.theme = new ThemeManager(this.view);
         const panes = this.createTabs(document.getElementById('sidebar'));
         this.inspector = new Inspector(this.model, panes, {
-            onFocus: key => this.focus(key),
+            onFocus: key => this.focus(key, {zoom: FOCUS_ZOOM}),
             onActivate: key => this.activate(key),
             onFindConsumers: key => this.findConsumers(key),
             loadConsumerPage: (key, page) => this.consumerPage(key, page),
@@ -441,10 +444,11 @@ export class App{
      * Select a node, centre it and show it in the inspector.
      *
      * @param {string} key
+     * @param {{zoom?: ?number}} [options] - *zoom*: also set the zoom factor
      */
-    focus(key){
+    focus(key, {zoom = null} = {}){
         this.view.select({node: key});
-        this.view.center(key);
+        this.view.center(key, {zoom});
     }
 
     /** Remove everything from the graph. */

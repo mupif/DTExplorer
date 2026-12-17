@@ -131,10 +131,12 @@ try{
     await page.click('[data-test-link]');
     await page.until(`dtView.selection?.node === ${JSON.stringify(E(beamId))}`);
     assert.equal(await page.eval(`document.querySelector('#inspector-head h3').textContent`), 'Beam');
+    assert.equal(await page.eval('dtView.paper.scale().sx'), 1.5);   // centred and zoomed, as the interactive browser
     checkErrors();
     console.log('ok - the inspector shows metadata and data; an ID in the data selects its node');
 
     // Used by of the BeamState: ➡ Find executions draws its one execution (with workflow and status)
+    await clickButton(page, '#toolbar', 'Fit');
     await page.click(part(E(BEAMSTATE_ID), 'title'));
     await clickButton(page, '.sidebar-tabs', 'Metadata');
     await page.until(`document.querySelector('#inspector-head h3')?.textContent === 'BeamState'`);
