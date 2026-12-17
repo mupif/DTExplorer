@@ -258,8 +258,9 @@ export class App{
     async activate(key){
         const node = this.model.node(key);
         if(!node) return;
-        if(node.expanded) return this.collapse(key);
-        return node.kind === 'entity' ? this.expandEntity(key) : this.expandExecution(key);
+        if(node.kind === 'entity') return node.expanded ? this.collapse(key) : this.expandEntity(key);
+        // executions are not collapsed (as in the interactive browser): loaded and shown, nothing to do
+        if(node.kind === 'execution' && !node.expanded) return this.expandExecution(key);
     }
 
     /**
@@ -370,17 +371,18 @@ export class App{
             const key = node.key;
             const items = [];
             if(node.kind === 'entity'){
-                items.push({label: node.state === 'loaded' ? 'Expand (read the links)' : 'Load and expand', action: () => this.expandEntity(key),
-                    disabled: node.type === UNKNOWN_TYPE});
-                items.push({label: 'Collapse', action: () => this.collapse(key), disabled: !node.expanded});
+                if(!node.expanded)
+                    items.push({label: node.state === 'loaded' ? 'Expand (read the links)' : 'Fetch and expand', action: () => this.expandEntity(key),
+                        disabled: node.type === UNKNOWN_TYPE});
+                if(node.state === 'loaded') items.push({label: 'Collapse (unload)', action: () => this.collapse(key)});
                 if(node.meta?.execution){
                     const x = this.model.findById(node.meta.execution);
                     if(x && x.state !== 'loaded') items.push({label: 'Load execution details', action: () => this.expandExecution(x.key)});
                 }
             }else{
-                items.push({label: node.state === 'loaded' ? 'Expand (show the roots)' : 'Load execution details',
-                    action: () => this.expandExecution(key), disabled: node.expanded});
-                items.push({label: 'Collapse', action: () => this.collapse(key), disabled: !node.expanded});
+                if(!node.expanded)
+                    items.push({label: node.state === 'loaded' ? 'Show the inputs and outputs' : 'Load execution details',
+                        action: () => this.expandExecution(key)});
             }
             items.push({label: 'Inspect', action: () => { this.view.select({node: key}); this.showTab('metadata'); }, separator: true});
             items.push({label: 'Show data', action: () => { this.view.select({node: key}); this.showTab('data'); },

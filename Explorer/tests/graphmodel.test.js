@@ -176,33 +176,45 @@ test('collapsing an execution keeps the edges the entities give', () => {
     assert.equal(g.edge(`i|${K('b1')}|${key}`).label, 'beam');
 });
 
-test('collapsing an entity removes what only it showed', () => {
+test('collapsing an entity makes it a stub; neighbours left without edges disappear', () => {
+    const g = new GraphModel();
+    g.mergeEntity(DB, schema, beam(2), {depth: 2, root: true});   // b1 → cs1 → rve1 (rve1 at the depth limit)
+    const removed = g.collapse(K('cs1'));
+    assert.deepEqual(removed, [K('rve1')]);
+    const cs = g.node(K('cs1'));
+    assert.deepEqual([cs.state, cs.expanded, cs.data, cs.meta], ['stub', false, null, null]);
+    // the container still holds the link: its edge stays
+    assert.deepEqual(kinds(g), [`link:${K('b1')}>${K('cs1')}`]);
+});
+
+test('collapsing removes only the edges the node gave; neighbours with other edges stay', () => {
     const g = new GraphModel();
     g.mergeEntity(DB, schema, beam(-1), {depth: -1, root: true});
-    const removed = g.collapse(K('cs1'));
-    assert.deepEqual(removed.sort(), [K('rve1'), K('ct1'), K('m1'), K('m2')].sort());
-    assert.equal(g.node(K('cs1')).expanded, false);
-    assert.equal(g.node(K('cs1')).state, 'loaded');
-    assert.deepEqual(kinds(g), [`link:${K('b1')}>${K('cs1')}`]);
+    // rve1 keeps its links to ct1, m1, m2 (as in the interactive browser)
+    assert.deepEqual(g.collapse(K('cs1')), []);
+    assert.ok(!g.edge(`l|${K('cs1')}|rve|`));
+    assert.equal(g.edgesOf(K('rve1')).outgoing.length, 3);
+    // the edges given by upstream/execution/parent go too
+    const h = new GraphModel();
+    h.mergeEntity(DB, schema, {meta: {id: 'b2', type: 'Beam', upstream: 'b1', parent: 'p1'}}, {root: true});
+    assert.deepEqual(h.collapse(K('b2')).sort(), [K('b1'), K('p1')].sort());
+    assert.deepEqual([...h.nodes.keys()], [K('b2')]);
 });
 
 test('a node shown by another path survives a collapse', () => {
     const g = new GraphModel();
-    g.mergeEntity(DB, schema, beam(-1), {depth: -1, root: true});
-    // A second root links the same RVE.
+    g.mergeEntity(DB, schema, beam(2), {depth: 2, root: true});
     g.mergeEntity(DB, schema, {meta: {id: 'rs1', type: 'ConcreteRVEState'}, rve: 'rve1'}, {root: true});
-    const removed = g.collapse(K('cs1'));
-    assert.deepEqual(removed, []);
-    assert.ok(g.node(K('m1')));
+    assert.deepEqual(g.collapse(K('cs1')), []);
+    assert.ok(g.node(K('rve1')));
 });
 
-test('collapsing a root keeps the root', () => {
+test('collapsing a root keeps the root; expanding brings the links back', () => {
     const g = new GraphModel();
-    g.mergeEntity(DB, schema, beam(-1), {depth: -1, root: true});
-    g.collapse(K('b1'));
+    g.mergeEntity(DB, schema, beam(1), {depth: 1, root: true});
+    assert.deepEqual(g.collapse(K('b1')), [K('cs1')]);
     assert.deepEqual([...g.nodes.keys()], [K('b1')]);
-    assert.equal(g.edges.size, 0);
-    // Expanding again brings the links back.
+    assert.equal(g.node(K('b1')).state, 'stub');
     g.mergeEntity(DB, schema, beam(1), {depth: 1});
     assert.equal(g.nodes.size, 2);
     assert.equal(g.node(K('b1')).expanded, true);

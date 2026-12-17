@@ -183,7 +183,7 @@ export class Inspector{
         let state;
         if(node.state !== 'loaded') state = h('span', {}, 'not loaded ', this.action('Load', () => this.onActivate(node.key)));
         else if(!node.expanded) state = h('span', {}, 'loaded, links not shown ', this.action('Expand', () => this.onActivate(node.key)));
-        else state = h('span', {}, 'loaded, links shown ', this.action('Collapse', () => this.onActivate(node.key)));
+        else state = h('span', {}, 'loaded, links shown ', this.action('Collapse', () => this.onActivate(node.key), 'Unload the entity (it becomes a stub again)'));
         let execution = this.idLink(meta.execution);
         if(meta.execution){
             const x = this.model.findById(meta.execution);
@@ -233,8 +233,8 @@ export class Inspector{
             ['Duration', duration],
             ['Attempts', String(r.Attempts ?? '')],
             ...(r.label ? [['Label', r.label]] : []),
-            ['Expanded', h('span', {}, node.expanded ? 'roots shown ' : 'roots not shown ',
-                this.action(node.expanded ? 'Collapse' : 'Expand', () => this.onActivate(node.key)))],
+            ['Inputs and outputs', node.expanded ? 'shown in the graph'
+                : h('span', {}, 'not shown ', this.action('Show', () => this.onActivate(node.key)))],
         ];
         const roots = executionRoots(r);
         const rootRows = roots.map(root => h('tr', {},

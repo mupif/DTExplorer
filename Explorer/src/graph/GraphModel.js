@@ -33,10 +33,13 @@
  * edge given by two nodes (e.g. an execution output known from both the execution and the entity) stays until both
  * are collapsed.
  *
- * Roots and pruning
- * -----------------
- * The entities the user opened are *roots*. After every change, nodes no longer connected (in either direction)
- * to a root are removed, e.g. the descendants of a collapsed entity unless something else still shows them.
+ * Collapsing and removing nodes
+ * -----------------------------
+ * As in the interactive browser, collapsing an entity makes it a stub again: its data, its links and the other
+ * edges its data gave (upstream, execution, parent, the executions using it) are removed, and the neighbours left
+ * without any edge disappear. Edges other nodes give stay (e.g. the link of the entity's container, which still
+ * holds it). The same rule removes a node whose last edge goes when data are read again (e.g. a link changed).
+ * The entities the user opened (*roots*) are never removed this way.
  *
  * Every node has a revision number ``rev``, increased whenever it changes, so that the view redraws only what
  * changed.
@@ -170,6 +173,8 @@ export class GraphModel{
         this.edges = new Map();
         /** Keys of the entities the user opened. @type {Set<string>} */
         this.roots = new Set();
+        /** Ends of the edges deleted during the current change (checked by ``#dropIsolated``). @type {Set<string>} */
+        this.touched = new Set();
     }
 
     /**
@@ -257,7 +262,7 @@ export class GraphModel{
         const key = this.#mergeEntity(db, schema, json, 0, depth, visited);
         if(root) this.roots.add(key);
         this.#dropRedundantParents();
-        this.#prune();
+        this.#dropIsolated();
         return key;
     }
 
@@ -288,13 +293,14 @@ export class GraphModel{
                 this.#edge('output', exec.key, ent.key, exec.key, {label: root.name});
             }
         }
-        this.#prune();
+        this.#dropIsolated();
         return exec.key;
     }
 
     /**
-     * Collapse a node: an entity hides its links, an execution its ``EDMMapping`` roots; the nodes no longer
-     * connected to a root are removed. The node keeps its data (it remains loaded).
+     * Collapse a node (see *Collapsing and removing nodes*): an entity becomes a stub again; an execution hides its
+     * ``EDMMapping`` roots and keeps its record. The edges the node gave are removed, and so are the neighbours
+     * left without any edge.
      *
      * @param {string} key
      * @returns {string[]} keys of the removed nodes
@@ -302,13 +308,11 @@ export class GraphModel{
     collapse(key){
         const node = this.nodes.get(key);
         if(!node) return [];
-        const kinds = node.kind === 'entity' ? ['link'] : ['input', 'output'];
-        this.#removeOrigin(key, kinds);
-        if(node.expanded){
-            node.expanded = false;
-            node.rev++;
-        }
-        return this.#prune();
+        this.#removeOrigin(key);
+        if(node.kind === 'entity') Object.assign(node, {state: 'stub', data: null, meta: null, consumers: null});
+        node.expanded = false;
+        node.rev++;
+        return this.#dropIsolated(new Set([key]));
     }
 
     /** Remove everything (a new start). */
@@ -316,6 +320,7 @@ export class GraphModel{
         this.nodes.clear();
         this.edges.clear();
         this.roots.clear();
+        this.touched.clear();
     }
 
     // --- internals ---
@@ -483,7 +488,7 @@ export class GraphModel{
     #dropRedundantParents(){
         const linked = new Set();
         for(const e of this.edges.values()) if(e.kind === 'link'){ linked.add(`${e.source}>${e.target}`); linked.add(`${e.target}>${e.source}`); }
-        for(const [key, e] of this.edges) if(e.kind === 'parent' && linked.has(`${e.source}>${e.target}`)) this.edges.delete(key);
+        for(const [key, e] of this.edges) if(e.kind === 'parent' && linked.has(`${e.source}>${e.target}`)) this.#deleteEdge(key);
     }
 
     /**
@@ -495,42 +500,38 @@ export class GraphModel{
     #removeOrigin(origin, kinds = null){
         for(const [key, edge] of this.edges){
             if(kinds && !kinds.includes(edge.kind)) continue;
-            if(edge.origins.delete(origin) && edge.origins.size === 0) this.edges.delete(key);
+            if(edge.origins.delete(origin) && edge.origins.size === 0) this.#deleteEdge(key);
         }
     }
 
     /**
-     * Remove the nodes not connected to a root (nothing when there are no roots), with their edges.
+     * Delete an edge; its ends are checked for isolation at the end of the change (``#dropIsolated``).
      *
+     * @param {string} key
+     */
+    #deleteEdge(key){
+        const edge = this.edges.get(key);
+        this.touched.add(edge.source);
+        this.touched.add(edge.target);
+        this.edges.delete(key);
+    }
+
+    /**
+     * Remove the nodes which lost their last edge during the change (not the roots, nor *keep*).
+     *
+     * @param {Set<string>} [keep] - nodes kept although left without edges (the collapsed node)
      * @returns {string[]} keys of the removed nodes
      */
-    #prune(){
-        if(this.roots.size === 0) return [];
-        const neighbours = new Map();
-        const link = (a, b) => {
-            if(!neighbours.has(a)) neighbours.set(a, []);
-            neighbours.get(a).push(b);
-        };
-        for(const edge of this.edges.values()){
-            link(edge.source, edge.target);
-            link(edge.target, edge.source);
-        }
-        const reached = new Set();
-        const stack = [...this.roots].filter(key => this.nodes.has(key));
-        while(stack.length){
-            const key = stack.pop();
-            if(reached.has(key)) continue;
-            reached.add(key);
-            for(const next of neighbours.get(key) || []) if(!reached.has(next)) stack.push(next);
-        }
+    #dropIsolated(keep = new Set()){
+        const connected = new Set();
+        for(const e of this.edges.values()){ connected.add(e.source); connected.add(e.target); }
         const removed = [];
-        for(const key of [...this.nodes.keys()])
-            if(!reached.has(key)){
+        for(const key of this.touched)
+            if(this.nodes.has(key) && !connected.has(key) && !this.roots.has(key) && !keep.has(key)){
                 this.nodes.delete(key);
                 removed.push(key);
             }
-        for(const [key, edge] of this.edges)
-            if(!reached.has(edge.source) || !reached.has(edge.target)) this.edges.delete(key);
+        this.touched.clear();
         return removed;
     }
 }

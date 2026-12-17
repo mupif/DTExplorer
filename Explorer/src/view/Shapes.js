@@ -239,7 +239,8 @@ export function createExecutionCell(node, desc, position, size, {selected = fals
     const {w, h} = size;
     const s = HEX_SLANT;
     const stub = node.state !== 'loaded';
-    const b = button(node.expanded, 'execution', !stub, w - s - 10, h);
+    // +: load the details, or show the inputs and outputs; executions are not collapsed (no −)
+    const b = node.expanded ? {markup: [], attrs: {}} : button(false, 'execution', !stub, w - s - 10, h);
     return new joint.shapes.dt.Execution({
         id: node.key,
         position: {x: position.x, y: position.y},
