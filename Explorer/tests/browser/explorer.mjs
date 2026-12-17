@@ -9,7 +9,9 @@
  * - ``CLONE_ID``: a clone of that beam (``meta.upstream``) produced by the execution ``EXECUTION_ID``
  *   (``meta.execution``);
  * - the execution record ``EXECUTION_ID``: status Finished, ``EDMMapping`` with the input root ``beam`` (the beam)
- *   and the output root ``out`` (the clone, ``createFrom``), an input with ``EDMPath`` ``beam.length``.
+ *   and the output root ``out`` (the clone, ``createFrom``), an input with ``EDMPath`` ``beam.length``;
+ * - 7 more executions using the beam as input (8 in all) and 1 using the BeamState;
+ * - ``MATERIAL_ID``: a MaterialRecord whose stored ``meta.parent`` is the BeamState.
  *
  * The page is served by the test, with its ``config.js`` replaced by one pointing to ``API_URL`` (the API URL is not
  * a page parameter). With ``PAGE_URL`` (e.g. ``http://127.0.0.1:8005/dt_explorer/index.html``, DT Explorer as MuPIF
@@ -19,9 +21,9 @@
 import assert from 'node:assert/strict';
 import {serve, launch, errorCheck, cell, part, clickButton, apiRequests} from './cdp.mjs';
 
-const {API_URL, API_USER, API_PASSWORD, EDM_DB, BEAMSTATE_ID, CLONE_ID, EXECUTION_ID, PAGE_URL} = process.env;
-if(!API_URL || !API_USER || !API_PASSWORD || !EDM_DB || !BEAMSTATE_ID || !CLONE_ID || !EXECUTION_ID){
-    console.error('Set API_URL, API_USER, API_PASSWORD, EDM_DB, BEAMSTATE_ID, CLONE_ID and EXECUTION_ID (see the header of this file).');
+const {API_URL, API_USER, API_PASSWORD, EDM_DB, BEAMSTATE_ID, CLONE_ID, EXECUTION_ID, MATERIAL_ID, PAGE_URL} = process.env;
+if(!API_URL || !API_USER || !API_PASSWORD || !EDM_DB || !BEAMSTATE_ID || !CLONE_ID || !EXECUTION_ID || !MATERIAL_ID){
+    console.error('Set API_URL, API_USER, API_PASSWORD, EDM_DB, BEAMSTATE_ID, CLONE_ID, EXECUTION_ID and MATERIAL_ID (see the header of this file).');
     process.exit(2);
 }
 const E = id => `e|${EDM_DB}|${id}`;
@@ -33,6 +35,19 @@ async function type(page, selector, text){
     await page.eval(`document.querySelector(${JSON.stringify(selector)}).select()`);
     await page.send('Input.insertText', {text});
 }
+
+/** Right click on an element and wait for the context menu; returns the labels of its items. */
+async function contextMenu(page, selector){
+    const {x, y} = await page.center(selector);
+    await page.send('Input.dispatchMouseEvent', {type: 'mousePressed', x, y, button: 'right', clickCount: 1});
+    await page.send('Input.dispatchMouseEvent', {type: 'mouseReleased', x, y, button: 'right', clickCount: 1});
+    await page.until(`!!document.querySelector('.context-menu')`);
+    return page.eval(`[...document.querySelectorAll('.context-menu button')].map(b => b.textContent)`);
+}
+
+/** Rows of the list of a group of executions in the inspector. */
+const listRows = `document.querySelectorAll('#metadata-pane .io-table.consumers tbody tr').length`;
+const pagerText = `document.querySelector('#metadata-pane .pager span')?.textContent`;
 
 /** @returns {string} expression: the node of a key as {state, expanded} (null if not shown) */
 const nodeState = key => `(n => n && {state: n.state, expanded: n.expanded})(dtModel.node(${JSON.stringify(key)}))`;
@@ -48,7 +63,9 @@ try{
     // the deployment's config.js, pointing to the API under test (not for a page served by MuPIF DB: its own)
     if(!PAGE_URL) page.onEvent = (method, params) => {
         if(method !== 'Fetch.requestPaused') return false;
-        const body = `export const API_URL = ${JSON.stringify(API_URL)};\nexport const DEFAULT_DEPTH = 2;\n`;
+        // small limits, so that the executions of the beam are grouped and listed on several pages
+        const body = `export const API_URL = ${JSON.stringify(API_URL)};\nexport const DEFAULT_DEPTH = 2;\n` +
+            'export const DEFAULT_ENTITY = null;\nexport const CONSUMERS_SHOWN_DIRECTLY = 2;\nexport const CONSUMERS_PAGE_SIZE = 3;\n';
         page.send('Fetch.fulfillRequest', {requestId: params.requestId, responseCode: 200,
             responseHeaders: [{name: 'Content-Type', value: 'text/javascript'}], body: Buffer.from(body).toString('base64')});
         return true;
@@ -89,12 +106,16 @@ try{
     checkErrors();
     console.log('ok - + and double click expand entities');
 
-    // − of the beam: cs and rve are hidden again
+    // − of the beam: it is unloaded (a stub again, as in the interactive browser); cs keeps its link to rve, the
+    // BeamState its link to the beam; + reads it again
     await page.click(part(E(beamId), 'button'));
-    await page.until(`!dtModel.node(${JSON.stringify(E(csId))})`);
-    assert.equal(await page.eval(`!!dtModel.node(${JSON.stringify(E(rveId))})`), false);
-    assert.deepEqual(await page.eval(nodeState(E(beamId))), {state: 'loaded', expanded: false});
-    console.log('ok - − collapses an entity');
+    await page.until(`dtModel.node(${JSON.stringify(E(beamId))}).state === 'stub'`);
+    assert.equal(await page.eval(`!!dtModel.edge(${JSON.stringify(`l|${E(beamId)}|cs|`)})`), false);
+    assert.ok(await page.eval(`!!dtModel.node(${JSON.stringify(E(csId))}) && !!dtModel.node(${JSON.stringify(E(rveId))})`));
+    assert.ok(await page.eval(`!!dtModel.edge(${JSON.stringify(`l|${E(BEAMSTATE_ID)}|beam|`)})`));
+    await page.click(part(E(beamId), 'button'));
+    await page.until(`dtModel.node(${JSON.stringify(E(beamId))}).state === 'loaded' && !!dtModel.edge(${JSON.stringify(`l|${E(beamId)}|cs|`)})`);
+    console.log('ok - − unloads an entity, + reads it again');
 
     // inspector: the BeamState, its Data tab, an ID link selecting the beam
     await clickButton(page, '#toolbar', 'Fit');
@@ -113,6 +134,52 @@ try{
     checkErrors();
     console.log('ok - the inspector shows metadata and data; an ID in the data selects its node');
 
+    // Used by of the BeamState: ➡ Find executions draws its one execution (with workflow and status)
+    await page.click(part(E(BEAMSTATE_ID), 'title'));
+    await clickButton(page, '.sidebar-tabs', 'Metadata');
+    await page.until(`document.querySelector('#inspector-head h3')?.textContent === 'BeamState'`);
+    await clickButton(page, '#metadata-pane', '➡ Find executions');
+    await page.until(`dtModel.node(${JSON.stringify(E(BEAMSTATE_ID))}).consumers?.total === 1`);
+    const stateUser = await page.eval(`dtModel.consumersShown(${JSON.stringify(E(BEAMSTATE_ID))})[0]`);
+    assert.equal(stateUser.state, 'stub');
+    assert.equal(stateUser.preview.WorkflowID, 'state-check');
+    assert.equal(await page.eval(`dtView.graph.getCell(${JSON.stringify(X(stateUser.id))}).attr('title/text')`), '⚙ state-check v1');
+    await page.until(`document.getElementById('metadata-pane').textContent.includes('1 execution')`);
+    console.log('ok - Find executions: few executions are drawn as nodes');
+
+    // the beam is used by 8 executions: more than CONSUMERS_SHOWN_DIRECTLY are grouped and listed page by page
+    const limits = await page.eval(`({shown: dtConfig.CONSUMERS_SHOWN_DIRECTLY, page: dtConfig.CONSUMERS_PAGE_SIZE})`);
+    const items = await contextMenu(page, part(E(beamId), 'title'));
+    assert.ok(items.includes('Find executions using this entity'), JSON.stringify(items));
+    await clickButton(page, '.context-menu', 'Find executions using this entity');
+    await page.until(`dtModel.node(${JSON.stringify(E(beamId))}).consumers?.total === 8`);
+    const G = `g|${EDM_DB}|${beamId}`;
+    if(8 > limits.shown){
+        assert.ok(await page.eval(`!!dtModel.node(${JSON.stringify(G)}) && !!dtModel.edge(${JSON.stringify(`u|${E(beamId)}|${G}`)})`));
+        assert.equal(await page.eval(`dtModel.consumersShown(${JSON.stringify(E(beamId))}).length`), 0);
+        assert.equal(await page.eval(`dtView.graph.getCell(${JSON.stringify(G)}).attr('title/text')`), '⚙ 8 executions');
+        // Used by of the beam: Show list selects the group
+        await page.until(`[...document.querySelectorAll('#metadata-pane a')].some(a => a.textContent === 'Show list')`);
+        await page.eval(`[...document.querySelectorAll('#metadata-pane a')].find(a => a.textContent === 'Show list').click()`);
+        await page.until(`dtView.selection?.node === ${JSON.stringify(G)} && ${listRows} === ${Math.min(8, limits.page)}`);
+        const pages = Math.ceil(8 / limits.page);
+        assert.equal(await page.eval(pagerText), `Page 1 / ${pages}`);
+        await page.shot('group-list');
+        await clickButton(page, '#metadata-pane', 'Next ›');
+        await page.until(`${pagerText} === 'Page 2 / ${pages}'`);
+        await page.eval(`document.querySelector('#metadata-pane .io-table.consumers tbody tr button').setAttribute('data-test-add', '')`);
+        await page.click('[data-test-add]');
+        await page.until(`dtModel.consumersShown(${JSON.stringify(E(beamId))}).length === 1 && ${pagerText} === 'Page 2 / ${pages}' && document.querySelectorAll('#metadata-pane .io-table.consumers td .muted').length >= 1`);
+        assert.equal(await page.eval(`dtView.graph.getCell(${JSON.stringify(G)}).attr('subtitle/text')`), 'use this entity (1 in graph)');
+        await clickButton(page, '#metadata-pane', '+ Add this page');
+        await page.until(`dtModel.consumersShown(${JSON.stringify(E(beamId))}).length === ${Math.min(limits.page, 8 - limits.page)}`);
+        console.log('ok - many executions: a group node, its list page by page, Add and Add this page');
+    }else{
+        assert.equal(await page.eval(`dtModel.consumersShown(${JSON.stringify(E(beamId))}).length`), 8);
+        console.log('ok - Find executions: the 8 executions using the beam are drawn as nodes (deployed limits)');
+    }
+    checkErrors();
+
     // Open entity: the clone of the beam, chosen from the list of Beams
     await clickButton(page, '#toolbar', 'Open…');
     await page.until(`!!document.querySelector('.dialog select[name="type"] option')`);
@@ -130,7 +197,22 @@ try{
     checkErrors();
     console.log('ok - Open entity: the clone with its upstream and execution');
 
-    // the execution: details loaded by its +, inspector with status, roots and inputs
+    // Open entity by a typed ID: a material whose stored parent is the BeamState ("belongs to")
+    await clickButton(page, '#toolbar', 'Open…');
+    await page.until(`!!document.querySelector('.dialog select[name="type"] option')`);
+    await page.eval(`(s => { s.value = 'MaterialRecord'; s.dispatchEvent(new Event('change')); })(document.querySelector('.dialog select[name="type"]'))`);
+    await type(page, '.dialog input[name="entityId"]', MATERIAL_ID);
+    await clickButton(page, '.dialog footer', 'Open');
+    await page.until(`dtModel.node(${JSON.stringify(E(MATERIAL_ID))})?.state === 'loaded'`);
+    const parentEdge = await page.eval(`dtModel.edge(${JSON.stringify(`p|${E(MATERIAL_ID)}|${E(BEAMSTATE_ID)}`)})?.label`);
+    assert.equal(parentEdge, 'belongs to');
+    await page.until(`document.getElementById('metadata-pane').textContent.includes('Parent${BEAMSTATE_ID}')`);
+    checkErrors();
+    console.log('ok - an entity with a stored parent: "belongs to"; Open entity by a typed ID');
+
+    // the execution: details loaded by its +, inspector with status, roots and inputs (centred first, as a user
+    // would bring it into view)
+    await page.eval(`dtView.center(${JSON.stringify(X(EXECUTION_ID))})`);
     await page.click(part(X(EXECUTION_ID), 'button'));
     await page.until(`dtModel.node(${JSON.stringify(X(EXECUTION_ID))}).state === 'loaded'`);
     assert.equal(await page.eval(`dtModel.edge(${JSON.stringify(`i|${E(beamId)}|${X(EXECUTION_ID)}`)}).label`), 'beam');
@@ -145,15 +227,12 @@ try{
     checkErrors();
     console.log('ok - loading an execution links its EDMMapping roots; the inspector shows it');
 
-    // context menu: Collapse the execution (its edges known from the entities stay)
-    const c = await page.center(part(X(EXECUTION_ID), 'body'));
-    await page.send('Input.dispatchMouseEvent', {type: 'mousePressed', x: c.x, y: c.y, button: 'right', clickCount: 1});
-    await page.send('Input.dispatchMouseEvent', {type: 'mouseReleased', x: c.x, y: c.y, button: 'right', clickCount: 1});
-    await page.until(`!!document.querySelector('.context-menu')`);
-    await clickButton(page, '.context-menu', 'Collapse');
-    await page.until(`!dtModel.node(${JSON.stringify(X(EXECUTION_ID))}).expanded`);
-    assert.ok(await page.eval(`!!dtModel.edge(${JSON.stringify(`o|${X(EXECUTION_ID)}|${E(CLONE_ID)}`)})`));
-    console.log('ok - the context menu collapses an execution');
+    // context menu of a loaded execution: no Collapse (as in the interactive browser), no +
+    const execItems = await contextMenu(page, part(X(EXECUTION_ID), 'body'));
+    assert.ok(execItems.includes('Inspect') && !execItems.some(t => t.includes('Collapse')), JSON.stringify(execItems));
+    await page.key('Escape', 'Escape', 27);
+    assert.equal(await page.eval(`!!document.querySelector('[model-id="${X(EXECUTION_ID)}"] [joint-selector="button"]')`), false);
+    console.log('ok - executions are not collapsed');
 
     // view: dark theme, minimap, sidebar
     await page.eval(`dtView.select(null)`);
