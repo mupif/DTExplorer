@@ -1,15 +1,96 @@
-# EDM Interactive Browser
+# DT Explorer
 
-Browser-based tools for exploring entities stored in the **MuPIF DB Entity Data Model (EDM)**. They show how entities are composed, which entities they were derived from, which workflow executions produced them, and which executions used them as input.
+Browser-based tools for exploring the **Digital Twins** stored in MuPIF DB: the entities of its **Entity Data Model (EDM)**. They show how entities are composed, which entities they were derived from, which workflow executions produced them, and which executions used them as input.
 
-The repository contains two independent single-page tools:
+The repository was called *EDMVisualizer* before (`github.com/mupif/EDMVisualizer` redirects here). It contains three independent tools:
 
 | Tool | File | Purpose |
 |---|---|---|
+| **Explorer** | [`Explorer/index.html`](Explorer/index.html) | The interactive browser rebuilt in the look and feel of the [EDM Editor](https://github.com/mupif/EDMEditor), with the same functions, a light and a dark theme, a minimap and a collapsible sidebar; no CDN. See [Explorer](#explorer). |
 | **Interactive browser** | [`DynamicVisualizer/index.html`](DynamicVisualizer/index.html) | Explore an entity graph step by step: expand and collapse nodes, follow executions, and inspect metadata and full data in a side panel. |
 | **Static visualizer** | [`StaticVisualizer/index.html`](StaticVisualizer/index.html) | Show the context of a selected entity as a compact Graphviz graph: entity types, labels and IDs, and their links to other entities and executions. It is meant for linking from or embedding in other pages. |
 
-Both tools talk directly to the MuPIF DB REST API (default: `https://test.mupif.org/api/`) and use the same authentication as the Python client [`mupifDB/api/client_mupif.py`](https://github.com/mupif/mupifDB/blob/master/mupifDB/api/client_mupif.py).
+All tools talk directly to the MuPIF DB REST API and use the same authentication as the Python client [`mupifDB/api/client_mupif.py`](https://github.com/mupif/mupifDB/blob/master/mupifDB/api/client_mupif.py).
+
+## Explorer
+
+![Explorer: entities, executions using them, and the inspector of an execution](Explorer/doc/explorer-light.png)
+
+The Explorer does what the [interactive browser](#interactive-browser) does, in the look of the EDM Editor:
+
+- **Entities** are boxes: the header shows the type and a short ID, and the rows show the stored values and the links. A list of links reads `name[n] → Type`; each item gets its own edge, labelled `[i]`. Link edges start from their row and have a diamond at the container. A box with many values starts folded: click ▾/▸ to fold or unfold it.
+- **Stubs** are dashed headers without rows. They stand for entities known only by their ID: linked entities, the upstream, the parent, or the roots of an execution.
+- **Executions** are orange hexagons showing `⚙ workflow vN` and the status. They are dashed until their details are loaded.
+- **Groups** are double-outlined hexagons, `⚙ N executions / use this entity`. When more executions use an entity than are drawn, they are listed page by page in the inspector.
+- **Edges**:
+  - links: gray;
+  - **belongs to** (`meta.parent`, only when the two entities are not linked otherwise): purple, dashed;
+  - **derived from** (upstream without an execution): orange, dashed;
+  - the inputs and outputs of executions: orange, labelled with the `EDMMapping` root.
+- The entities you opened have a blue mark on their left edge.
+
+### Running
+
+**Served by MuPIF DB.** MuPIF DB serves the Explorer under `/dt_explorer/` (e.g. `https://test.mupif.org/dt_explorer/`) when the environment variable `DT_EXPLORER_PATH` of its API names the `Explorer/` directory of this repository. The page then signs in to the API next to it, and nothing needs configuring.
+
+**Served elsewhere.** Serve the repository with any static web server and open `Explorer/index.html`. Set the server in [`Explorer/src/config.js`](Explorer/src/config.js):
+
+| Constant | Default | Meaning |
+|---|---|---|
+| `API_URL` | `../api/` | The MuPIF DB REST API, relative to the page or absolute. The default is the API next to the page's directory: `/api/` for `/dt_explorer/`, and it also works behind a proxy that serves MuPIF DB under a prefix. For a page served elsewhere, give the full URL (the API must then allow requests from the page's origin, CORS). |
+| `DEFAULT_DEPTH` | `2` | Levels of links read when an entity is opened or expanded (`max_level`) |
+| `DEFAULT_ENTITY` | `dms_sysbet01` / `Calibration` / `6ab514418294832e099ab9d8` | Entity opened when the page parameters name none. `null` starts with the Open entity dialog. |
+| `CONSUMERS_SHOWN_DIRECTLY` | `10` | Up to this many executions using an entity are drawn as nodes; more are grouped into one node |
+| `CONSUMERS_PAGE_SIZE` | `20` | Executions per page in the list of a group |
+
+The server is deliberately **not** a page parameter. A crafted link could otherwise make the sign-in dialog send your password to another server.
+
+### Use
+
+- **Sign in** with your MuPIF DB e-mail and password when the page asks. The password stays in the page's memory only, to renew the session. If the session cannot be renewed, the page asks again, keeps the graph and repeats the request.
+- **Open an entity** with the page parameters, or with File › Open entity… (**Open…**). In the dialog, choose the database and the entity type, then pick an entity from the list (in storage order, with the end date of the execution that created it) or type its ID. Each entity you open is added to the graph.
+
+  ![Open entity dialog](Explorer/doc/open-entity.png)
+- **Expand** a node with its **+** button or a double click:
+  - a stub, or an entity whose links are not shown, is read to the chosen depth (toolbar **Depth**);
+  - an execution's details are loaded, and all its `EDMMapping` roots are linked to it.
+
+  The node is selected and the view follows what was added. On an expanded entity, **−** collapses it, as the interactive browser does: the entity becomes a stub again, the edges its data gave are removed, and nodes left without edges disappear. Executions are not collapsed.
+- **Find executions using this entity** (context menu, or **➡ Find executions** under *Used by* in the inspector):
+  - up to `CONSUMERS_SHOWN_DIRECTLY` executions are drawn as stubs labelled with their workflow and status;
+  - more are drawn as one group. Select the group to list them `CONSUMERS_PAGE_SIZE` at a time (only the records of the page shown are read). **+ Add** adds one execution to the graph, **+ Add this page** all of the page.
+
+  ![The executions using a beam, listed page by page](Explorer/doc/group-list.png)
+- **Inspect**: click a node, a row or an edge. The sidebar shows the full ID with **Copy**, and two tabs:
+  - **Metadata**:
+    - for an entity: type, database, state, parent, upstream, the execution that produced it (its status once loaded, else **Load execution details**), *Used by*, and the other keys of `meta`;
+    - for an execution: workflow, status, requester, dates, duration, attempts, its EDM roots, and the inputs and outputs (each `EDMPath` links to its entity);
+    - for a group: its list;
+    - for an edge: the relation and both ends.
+  - **Data**: the stored JSON as a tree, with a search box (Enter moves to the next match). IDs of nodes in the graph are links: clicking one selects the node, centres it and zooms in.
+- **Right click** a node for the same actions, plus Inspect, Show data and Center.
+- **View** menu: Fit, Arrange (lays everything out anew; nodes you moved otherwise keep their place), Sidebar, Minimap, and the light, dark or system theme.
+
+![Explorer in the dark theme](Explorer/doc/explorer-dark.png)
+
+The page parameters are those of the interactive browser (`db`, `type`, `id`, `depth`; see [Page parameters](#page-parameters-linking-and-embedding)), so links can point to either page. The execution roots are classified as MuPIF DB does: a root is an output when the execution creates it (`createFrom` or `createNew`, `EDMMapping_Model.isOutput()`) or writes to it.
+
+### Tests
+
+Unit tests (graph model, box contents, layout, page parameters, JSON search, API requests; Node 22, no dependencies):
+
+```bash
+npm test
+```
+
+The browser test, [`Explorer/tests/browser/explorer.mjs`](Explorer/tests/browser/explorer.mjs), drives headless Chromium against a running MuPIF DB API. Its header lists the data it expects. By default it serves its own copy of the page and replaces `config.js` with one pointing to `API_URL`. With `PAGE_URL` it tests a deployed page instead. It only reads.
+
+```bash
+CHROME=/path/to/chrome-headless-shell API_URL=http://127.0.0.1:8005/api/ API_USER=… API_PASSWORD=… \
+EDM_DB=… BEAMSTATE_ID=… CLONE_ID=… EXECUTION_ID=… MATERIAL_ID=… npm run test:browser
+```
+
+The rest of this document describes the interactive browser and the static visualizer. They load their libraries from CDNs, and their API URL is a constant in the page (default `https://test.mupif.org/api/`).
 
 ## Prerequisites
 
@@ -25,8 +106,8 @@ There is nothing to build and no server-side component.
 ## Installation
 
 ```bash
-git clone <repository-url> EDMInteractiveBrowser
-cd EDMInteractiveBrowser
+git clone https://github.com/mupif/DTExplorer.git
+cd DTExplorer
 ```
 
 Serve the directory with any static web server, for example:
@@ -225,7 +306,18 @@ All requests except login send `Authorization: Bearer <token>`.
 ## Repository layout
 
 ```
+Explorer/                      Explorer (the interactive browser in the look of the EDM Editor)
+  index.html                   the page
+  src/config.js                the MuPIF DB server (API_URL), defaults and limits
+  src/graph/                   the explored graph (GraphModel) and its layout (no DOM)
+  src/view/                    canvas, shapes, inspector, JSON tree, dialogs, menus, theme, minimap, sidebar
+  src/api/, src/data/, src/model/   MuPIF DB client, value formatting, schema (copied from the EDM Editor)
+  lib/                         vendored JointJS and dagre
+  css/explorer.css
+  tests/                       unit tests (npm test) and the browser test
+  doc/                         screenshots
 DynamicVisualizer/index.html   Interactive browser (Cytoscape.js + JSONEditor)
 StaticVisualizer/index.html    Static entity-context graph (Graphviz via Viz.js)
+package.json                   the test commands (no dependencies)
 README.md
 ```
