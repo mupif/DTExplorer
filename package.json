@@ -1,0 +1,12 @@
+{
+  "name": "mupif-dt-explorer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Browser tools exploring the Digital Twins stored in MuPIF DB (static web pages). This manifest only declares the module type and the test commands of Explorer/; there are no dependencies.",
+  "license": "LGPL-3.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "test:browser": "node Explorer/tests/browser/explorer.mjs"
+  }
+}
