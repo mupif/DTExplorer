@@ -101,3 +101,13 @@ test('layout: moved nodes keep their place, the anchor stays, the rest follows i
     assert.deepEqual(next.get(K('b1')), moved.get(K('b1')));
     assert.deepEqual(next.get(K('cs1')), {x: first.get(K('cs1')).x + 300, y: first.get(K('cs1')).y + 100});
 });
+
+test('edge styles: links with a diamond at the container, belongs to purple dashed, derived dashed', async () => {
+    const {edgeStyle, COLORS} = await import('../src/view/Shapes.js');
+    assert.equal(edgeStyle('link').sourceMarker.type, 'path');
+    assert.equal(edgeStyle('link').targetMarker, null);
+    assert.equal(edgeStyle('parent').color, COLORS.parent);
+    assert.ok(edgeStyle('parent').dash && edgeStyle('derived').dash && edgeStyle('uses').dash);
+    assert.equal(edgeStyle('input').dash, null);
+    assert.equal(edgeStyle('output').color, COLORS.process);
+});

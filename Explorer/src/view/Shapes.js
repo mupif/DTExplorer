@@ -10,8 +10,9 @@
  *
  * ``dt.Execution`` is an orange hexagon (dashed while not loaded) with a +/− button on its lower edge.
  *
- * ``dt.Edge``: a link attribute (gray arrow from its row), ``derived from`` (orange, dashed) and the inputs and
- * outputs of executions (orange; labelled with the ``EDMMapping`` root).
+ * ``dt.Edge``: a link attribute (gray, from its row, with a diamond at the container), ``belongs to`` (purple, dashed),
+ * ``derived from`` (orange, dashed) and the inputs and outputs of executions (orange; labelled with the
+ * ``EDMMapping`` root); see ``edgeStyle``.
  *
  * The browser globals ``joint`` (JointJS) and ``document`` are used.
  */
@@ -26,14 +27,14 @@ export const CANVAS_THEMES = {
         paper: '#f7f8fa', grid: '#c9ced6', body: '#ffffff', stroke: '#8c959f', header: '#8fd3f4', headerText: '#1f2328',
         text: '#1f2328', muted: '#57606a', link: '#555555', linkRow: '#0b5394', portStroke: '#ffffff',
         selected: '#e36209', selectedRow: '#fff1e5', stub: '#eef1f4', button: '#1a7f37', buttonText: '#ffffff',
-        process: '#d4600f', execFill: '#ffe8d1', execStroke: '#d4600f', execText: '#1f2328', root: '#0969da',
+        process: '#d4600f', execFill: '#ffe8d1', execStroke: '#d4600f', execText: '#1f2328', root: '#0969da', parent: '#a855c7',
         shadow: 0.15,
     },
     dark: {
         paper: '#0d1117', grid: '#2d333b', body: '#1c2128', stroke: '#545d68', header: '#1f4e6e', headerText: '#e6edf3',
         text: '#e6edf3', muted: '#9aa5b1', link: '#9aa5b1', linkRow: '#79c0ff', portStroke: '#1c2128',
         selected: '#f0883e', selectedRow: '#3d2a1a', stub: '#22272e', button: '#2ea043', buttonText: '#ffffff',
-        process: '#f0883e', execFill: '#3d2a1a', execStroke: '#f0883e', execText: '#e6edf3', root: '#58a6ff',
+        process: '#f0883e', execFill: '#3d2a1a', execStroke: '#f0883e', execText: '#e6edf3', root: '#58a6ff', parent: '#d2a8ff',
         shadow: 0.5,
     },
 };
@@ -53,6 +54,9 @@ export function setCanvasTheme(name){
 
 /** Arrow at the target of an edge. */
 const ARROW = {type: 'path', d: 'M 9 -5 0 0 9 5 z'};
+
+/** Diamond at the container of a link (composition, as the interactive browser and UML draw it). */
+const DIAMOND = {type: 'path', d: 'M 0 0 6 -4 12 0 6 4 z'};
 
 /** Slant of the hexagon sides. */
 const HEX_SLANT = 14;
@@ -262,6 +266,24 @@ export function createExecutionCell(node, desc, position, size, {selected = fals
 }
 
 /**
+ * How an edge of a kind is drawn (as in the interactive browser): a link is a gray line with a diamond at the
+ * container; ``belongs to`` purple dashed; ``derived from`` orange dashed; the inputs and outputs of executions
+ * orange arrows, dashed to a group of executions (``uses``).
+ *
+ * @param {string} kind - edge kind (GraphModel)
+ * @returns {{color: string, dash: ?string, sourceMarker: ?Object, targetMarker: ?Object}}
+ */
+export function edgeStyle(kind){
+    switch(kind){
+    case 'link': return {color: COLORS.link, dash: null, sourceMarker: DIAMOND, targetMarker: null};
+    case 'parent': return {color: COLORS.parent, dash: '6 4', sourceMarker: null, targetMarker: ARROW};
+    case 'derived': return {color: COLORS.process, dash: '6 4', sourceMarker: null, targetMarker: ARROW};
+    case 'uses': return {color: COLORS.process, dash: '4 3', sourceMarker: null, targetMarker: ARROW};
+    default: return {color: COLORS.process, dash: null, sourceMarker: null, targetMarker: ARROW};
+    }
+}
+
+/**
  * Create an edge.
  *
  * @param {import('../graph/GraphModel.js').Edge} edge
@@ -276,19 +298,18 @@ export function createEdgeCell(edge, model, selected){
         if(side === 'target') return {id: key, port: 'head'};
         return {id: key, port: edge.kind === 'link' ? linkPortId(edge.attribute) : 'tail'};
     };
-    const process = edge.kind !== 'link';
-    const stroke = selected ? COLORS.selected : (process ? COLORS.process : COLORS.link);
+    const style = edgeStyle(edge.kind);
     const label = edge.kind === 'link' ? (edge.index !== null ? `[${edge.index}]` : '') : edge.label;
     return new joint.shapes.dt.Edge({
         id: edge.key,
         source: end(edge.source, 'source'),
         target: end(edge.target, 'target'),
-        attrs: {line: {stroke, strokeWidth: selected ? 2.5 : 1.5, strokeDasharray: edge.kind === 'derived' ? '6 4' : null,
-            targetMarker: ARROW}},
+        attrs: {line: {stroke: selected ? COLORS.selected : style.color, strokeWidth: selected ? 2.5 : 1.5, strokeDasharray: style.dash,
+            sourceMarker: style.sourceMarker ?? {type: 'none'}, targetMarker: style.targetMarker ?? {type: 'none'}}},
         labels: label ? [{
             position: edge.kind === 'link' ? {distance: -30} : 0.5,   // list indices at the target end (they part there)
             attrs: {
-                text: {text: label, fontSize: 10, fontFamily: FONT_FAMILY, fill: process ? COLORS.process : COLORS.muted},
+                text: {text: label, fontSize: 10, fontFamily: FONT_FAMILY, fill: edge.kind === 'link' ? COLORS.muted : style.color},
                 rect: {fill: COLORS.paper, stroke: 'none', rx: 3, ry: 3},
             },
         }] : [],
@@ -307,8 +328,7 @@ export function createEdgeCell(edge, model, selected){
 export function markSelected(cell, selected, attribute = null){
     const type = cell.get('type');
     if(type === 'dt.Edge'){
-        const process = cell.get('dtKind') !== 'link';
-        cell.attr('line', {stroke: selected ? COLORS.selected : (process ? COLORS.process : COLORS.link), strokeWidth: selected ? 2.5 : 1.5});
+        cell.attr('line', {stroke: selected ? COLORS.selected : edgeStyle(cell.get('dtKind')).color, strokeWidth: selected ? 2.5 : 1.5});
     }else if(type === 'dt.Execution'){
         cell.attr('body', {stroke: selected ? COLORS.selected : COLORS.execStroke, strokeWidth: selected ? 2.5 : 1.5});
     }else if(type === 'dt.Entity'){

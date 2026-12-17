@@ -21,6 +21,8 @@
  * - ``link``: a link attribute, from the entity holding it to the linked entity; one edge for every item of a
  *   list link (labelled ``name[i]``);
  * - ``derived``: ``meta.upstream`` without ``meta.execution``: the entity was derived (cloned) from the upstream;
+ * - ``parent``: ``meta.parent`` (labelled ``belongs to``), from the entity to its parent, only when the two are not
+ *   linked otherwise (the API gives nested entities the entity they were reached from as parent);
  * - ``input``/``output``: entity → execution → entity. From ``meta`` (upstream → execution → entity) and from the
  *   ``EDMMapping`` of a loaded execution (labelled with the root name). A root is an output when the execution
  *   creates it (``createFrom`` or ``createNew``, see ``EDMMapping_Model.isOutput`` of MuPIF DB) or writes to it
@@ -89,7 +91,7 @@ export function executionKey(id){
 /**
  * @typedef {Object} Edge
  * @property {string} key
- * @property {'link'|'derived'|'input'|'output'} kind
+ * @property {'link'|'derived'|'parent'|'input'|'output'} kind
  * @property {string} source - node key
  * @property {string} target - node key
  * @property {string} label
@@ -254,6 +256,7 @@ export class GraphModel{
         const visited = new Map();
         const key = this.#mergeEntity(db, schema, json, 0, depth, visited);
         if(root) this.roots.add(key);
+        this.#dropRedundantParents();
         this.#prune();
         return key;
     }
@@ -372,7 +375,7 @@ export class GraphModel{
         if(linksIncluded) node.expanded = true;
         node.rev++;
 
-        this.#removeOrigin(node.key, ['derived', 'input', 'output']);
+        this.#removeOrigin(node.key, ['derived', 'parent', 'input', 'output']);
         this.#metaEdges(node);
 
         if(linksIncluded){
@@ -389,12 +392,15 @@ export class GraphModel{
     }
 
     /**
-     * Edges from ``meta.upstream`` and ``meta.execution`` of a loaded entity.
+     * Edges from ``meta.upstream``, ``meta.execution`` and ``meta.parent`` of a loaded entity.
      *
      * @param {EntityNode} node
      */
     #metaEdges(node){
-        const {upstream, execution} = node.meta;
+        const {upstream, execution, parent} = node.meta;
+        // the parent's type is not in meta (the interactive browser showed such stubs as Unknown too)
+        if(parent && parent !== node.id)
+            this.#edge('parent', node.key, this.#entity(node.db, parent, UNKNOWN_TYPE).key, node.key, {label: 'belongs to'});
         if(execution){
             const exec = this.#execution(execution, node.db);
             if(upstream) this.#edge('input', this.#entity(node.db, upstream, node.type).key, exec.key, node.key, {label: 'upstream'});
@@ -468,6 +474,16 @@ export class GraphModel{
         }
         edge.origins.add(origin);
         return edge;
+    }
+
+    /**
+     * Remove ``belongs to`` edges between entities linked otherwise (a nested entity is merged before the link
+     * edge of its container exists, so this is checked after each change).
+     */
+    #dropRedundantParents(){
+        const linked = new Set();
+        for(const e of this.edges.values()) if(e.kind === 'link'){ linked.add(`${e.source}>${e.target}`); linked.add(`${e.target}>${e.source}`); }
+        for(const [key, e] of this.edges) if(e.kind === 'parent' && linked.has(`${e.source}>${e.target}`)) this.edges.delete(key);
     }
 
     /**

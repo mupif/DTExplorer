@@ -238,3 +238,23 @@ test('entities without a schema: nested entities are still recognised as links',
 test('not an entity', () => {
     assert.throws(() => new GraphModel().mergeEntity(DB, schema, {value: 1}), /meta\.id/);
 });
+
+test('meta.parent gives a "belongs to" edge to a stub, unless the two are linked', () => {
+    const g = new GraphModel();
+    // stored meta.parent of a root: belongs to the parent (type unknown)
+    g.mergeEntity(DB, schema, {meta: {id: 'cs9', type: 'CrossSection', parent: 'b9'}}, {root: true});
+    assert.deepEqual(kinds(g), [`parent:${K('cs9')}>${K('b9')}`]);
+    assert.equal(g.edge(`p|${K('cs9')}|${K('b9')}`).label, 'belongs to');
+    assert.equal(g.node(K('b9')).type, 'Unknown');
+    // nested entities have the entity they were reached from as parent: the link edge is enough
+    const g2 = new GraphModel();
+    const b = beam(-1);
+    b.cs.meta.parent = 'b1';
+    b.cs.rve.meta.parent = 'cs1';
+    g2.mergeEntity(DB, schema, b, {root: true});
+    assert.equal([...g2.edges.values()].filter(e => e.kind === 'parent').length, 0);
+    // a link found later makes an existing "belongs to" redundant
+    g.mergeEntity(DB, schema, {meta: {id: 'b9', type: 'Beam'}, cs: 'cs9'});
+    assert.deepEqual(kinds(g), [`link:${K('b9')}>${K('cs9')}`]);
+    assert.equal(g.node(K('b9')).type, 'Beam');
+});

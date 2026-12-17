@@ -52,7 +52,7 @@ export function formatDuration(ms){
 const NONE = '—';
 
 /** Names of the edge kinds. */
-const RELATIONS = {link: 'Link', derived: 'Derived from', input: 'Execution input', output: 'Execution output'};
+const RELATIONS = {link: 'Link', derived: 'Derived from', parent: 'Belongs to', input: 'Execution input', output: 'Execution output'};
 
 export class Inspector{
     /**
