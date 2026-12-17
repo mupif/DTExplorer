@@ -56,6 +56,9 @@ function fakeApi(){
         if(path === 'EDM/dms0/Beam') return json({collection: [{id: 'b1'}], pagination: {page: 1, pageSize: 20, totalCount: 1}});
         if(path === 'EDM/dms0/Beam/b 1') return json({meta: {id: 'b 1', type: 'Beam'}});
         if(path === 'executions/x1') return json({entity: {WorkflowID: 'wf'}});
+        if(path === 'executions/x2') return json({entity: {WorkflowID: 'wf2'}});
+        if(path === 'EDM/dms0/Beam/b1/executions_using_entity')
+            return json({collection: ['x2', 'x1'], pagination: {page: Number(u.searchParams.get('page')), pageSize: 2, totalCount: 5}});
         return new Response('{"detail": "Not Found"}', {status: 404});
     };
     return {fetch, calls};
@@ -84,4 +87,22 @@ test('ExplorerApi: schema read once, entity with depth, execution record', async
     ]);
     await assert.rejects(x.schema('nope'), {status: 404});
     assert.equal(x.schemas.has('nope'), false);   // tried again next time
+});
+
+test('ExplorerApi: execution records kept; executions using an entity', async () => {
+    const api = fakeApi();
+    const client = new MupifDbClient('http://h/api/', {fetch: api.fetch});
+    await client.login('a@b', 'pw');
+    const x = new ExplorerApi(client);
+    assert.equal(x.cachedExecution('x1'), null);
+    await x.getExecution('x1');
+    await x.getExecution('x1');
+    assert.deepEqual(x.cachedExecution('x1'), {WorkflowID: 'wf'});
+    const page = await x.executionsUsingEntity('dms0', 'Beam', 'b1', 2, 2);
+    assert.deepEqual(page, {collection: ['x2', 'x1'], pagination: {page: 2, pageSize: 2, totalCount: 5}});
+    // records of a page: read once, those failing left out
+    const records = await x.getExecutions([...page.collection, 'gone']);
+    assert.deepEqual([...records.keys()], ['x2', 'x1']);
+    assert.deepEqual(api.calls.filter(c => c.startsWith('GET executions')), ['GET executions/x1', 'GET executions/x2', 'GET executions/gone']);
+    assert.ok(api.calls.includes('GET EDM/dms0/Beam/b1/executions_using_entity?page=2&pageSize=2'));
 });

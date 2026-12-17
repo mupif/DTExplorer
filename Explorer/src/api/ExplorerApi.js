@@ -5,7 +5,11 @@
  *   the entities of a type, for the *Open entity* dialog);
  * - ``getEntity``: an entity with its links resolved to a depth (``GET EDM/{db}/{type}/{id}?max_level=…&meta=true``;
  *   the former DynamicVisualizer read the same);
- * - ``getExecution``: an execution record (``GET executions/{id}``) with its ``EDMMapping`` and inputs/outputs.
+ * - ``getExecution``: an execution record (``GET executions/{id}``) with its ``EDMMapping`` and inputs/outputs; records
+ *   are kept (``cachedExecution``), shared by the execution nodes and the lists of executions using an entity, as in
+ *   the interactive browser;
+ * - ``executionsUsingEntity``: a page of the IDs of the executions using an entity as an input root
+ *   (``GET EDM/{db}/{type}/{id}/executions_using_entity``; newest first) with their total count.
  *
  * The module has no DOM dependency (tested in Node with a fake ``fetch``).
  */
@@ -22,6 +26,8 @@ export class ExplorerApi{
         this.schemas = new Map();
         /** Schemas read, per database, once they arrived (for synchronous lookups of the view). @type {Map<string, Schema>} */
         this.loadedSchemas = new Map();
+        /** Execution records read, by ID. @type {Map<string, Object>} */
+        this.executions = new Map();
     }
 
     /** @returns {Promise<string[]>} the EDM databases */
@@ -83,9 +89,46 @@ export class ExplorerApi{
 
     /**
      * @param {string} id
-     * @returns {Promise<Object>} the execution record
+     * @returns {Promise<Object>} the execution record (read once; a failed read is tried again next time)
      */
     async getExecution(id){
-        return (await this.client.request('GET', `executions/${encodeURIComponent(id)}`)).entity;
+        if(!this.executions.has(id))
+            this.executions.set(id, (await this.client.request('GET', `executions/${encodeURIComponent(id)}`)).entity);
+        return this.executions.get(id);
+    }
+
+    /**
+     * @param {string} id
+     * @returns {?Object} the execution record if it was read already
+     */
+    cachedExecution(id){
+        return this.executions.get(id) ?? null;
+    }
+
+    /**
+     * Read the records of executions (not read yet), ignoring those which cannot be read (they are shown without
+     * details, as in the interactive browser).
+     *
+     * @param {string[]} ids
+     * @returns {Promise<Map<string, Object>>} the records read, by ID
+     */
+    async getExecutions(ids){
+        await Promise.all(ids.map(id => this.getExecution(id).catch(err => console.warn(`Execution ${id}:`, err))));
+        return new Map(ids.filter(id => this.executions.has(id)).map(id => [id, this.executions.get(id)]));
+    }
+
+    /**
+     * A page of the executions using an entity as an input root.
+     *
+     * @param {string} db
+     * @param {string} type
+     * @param {string} id
+     * @param {number} page - from 1
+     * @param {number} pageSize
+     * @returns {Promise<{collection: string[], pagination: {page: number, pageSize: number, totalCount: number}}>}
+     */
+    executionsUsingEntity(db, type, id, page, pageSize){
+        return this.client.request('GET', `${MupifDbClient.edm(db)}/${encodeURIComponent(type)}/${encodeURIComponent(id)}/executions_using_entity`,
+            {query: {page, pageSize}});
     }
 }
